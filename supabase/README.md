@@ -12,3 +12,12 @@ that these migrations touch so the tests run on a plain local PostgreSQL.
 
 Test: `PGHOST=... PGPORT=... PGUSER=postgres ./run-local-tests.sh` (59 checks, about half are "must refuse").
 Also checked on live inside a transaction that was rolled back (10 checks, no data left behind).
+
+## 0009 Online bill payments with Razorpay (15 Dec 2026)
+- Each shop connects its **own** Razorpay account, so customer money never passes through KIRO (no payment-aggregator licence needed).
+- `shop_payment_accounts`: Key ID and mode only. The Key Secret is in Supabase Vault; no browser role can read it.
+- `online_payments`: one row per payment link. Staff can read their shop's rows; only the Edge Function changes them.
+- A payment is `paid` only when Razorpay reports the link paid with exactly the bill amount (one captured payment). Paid is final.
+- Edge Function `functions/razorpay` (actions: connect, disconnect, create, status, cancel). Deployed live as `razorpay`, JWT required.
+- Tests: `tests/20_payments_tests.sql` (40 database checks) and `functions/tests/razorpay.test.ts` (36 checks against the real local database and a fake Razorpay):
+  `PGHOST=/tmp PGPORT=5433 PGUSER=postgres PGDATABASE=postgres node --experimental-strip-types functions/tests/razorpay.test.ts`
