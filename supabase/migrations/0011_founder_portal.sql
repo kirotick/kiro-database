@@ -15,7 +15,7 @@
 --
 -- Also tightens 0007's policies: before this, any KIRO admin could read staff emails and write plans straight
 -- through the API without the authenticator code. Now direct table access needs founder or CEO with aal2.
--- Safe to run twice.
+-- Safe to run twice. auth.users.email/phone are varchar on live, so they are cast to text where returned.
 
 set search_path = public, pg_temp;
 
@@ -179,7 +179,7 @@ begin
   if char_length(q) > 80 then raise exception 'invalid_input: search is too long' using errcode = '22023'; end if;
   perform public.portal_log('viewed accounts', '', case when q = '' then 'all' else 'search: ' || q end);
   return query
-  select u.id, st.company_id, c.name, st.name, st.role, u.email, u.phone, u.created_at, u.last_sign_in_at,
+  select u.id, st.company_id, c.name, st.name, st.role, u.email::text, u.phone::text, u.created_at, u.last_sign_in_at,
          u.email_confirmed_at is not null, coalesce(u.banned_until > now(), false)
   from public.staff st join auth.users u on u.id = st.user_id join public.companies c on c.id = st.company_id
   where st.active and st.role in ('owner','manager')
@@ -197,7 +197,7 @@ begin
   if p_action not in ('lock','unlock','sign_out') then raise exception 'invalid_input: action must be lock, unlock or sign_out' using errcode = '22023'; end if;
   if char_length(btrim(coalesce(p_reason, ''))) < 3 then raise exception 'invalid_input: give a reason' using errcode = '22023'; end if;
   if exists (select 1 from public.platform_admins where user_id = p_user) then raise exception 'not_allowed: KIRO team accounts are managed in Team' using errcode = '42501'; end if;
-  select coalesce(u.email, u.phone, u.id::text) into who from auth.users u where u.id = p_user;
+  select coalesce(u.email::text, u.phone::text, u.id::text) into who from auth.users u where u.id = p_user;
   if who is null then raise exception 'not_found: no such account' using errcode = 'P0002'; end if;
   select st.company_id into cid from public.staff st where st.user_id = p_user and st.active order by st.created_at limit 1;
   if p_action = 'lock' then
@@ -236,7 +236,7 @@ create or replace function public.admin_team() returns table (user_id uuid, emai
 language plpgsql stable security definer set search_path = public, pg_temp as $$
 begin
   perform public.portal_need(array['founder']);
-  return query select pa.user_id, u.email, pa.name, pa.role, pa.added_at, u.last_sign_in_at
+  return query select pa.user_id, u.email::text, pa.name, pa.role, pa.added_at, u.last_sign_in_at
     from public.platform_admins pa join auth.users u on u.id = pa.user_id order by pa.added_at;
 end $$;
 
@@ -280,7 +280,7 @@ language plpgsql stable security definer set search_path = public, pg_temp as $$
 begin
   perform public.portal_need(array['founder']);
   if p_limit is null or p_limit not between 1 and 1000 then raise exception 'invalid_input: limit 1 to 1000' using errcode = '22023'; end if;
-  return query select a.at, coalesce(u.email, a.actor::text), a.actor_role, a.action, a.target, a.detail
+  return query select a.at, coalesce(u.email::text, a.actor::text), a.actor_role, a.action, a.target, a.detail
     from public.platform_admin_audit a left join auth.users u on u.id = a.actor order by a.at desc limit p_limit;
 end $$;
 
