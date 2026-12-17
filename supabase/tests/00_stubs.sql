@@ -15,7 +15,9 @@ end $$;
 grant usage on schema public, auth, extensions to anon, authenticated, service_role;
 grant all on all functions in schema extensions to anon, authenticated, service_role;
 
-create table auth.users (id uuid primary key, email text, email_confirmed_at timestamptz, phone text);
+create table auth.users (id uuid primary key, email text, email_confirmed_at timestamptz, phone text,
+  created_at timestamptz default now(), last_sign_in_at timestamptz, banned_until timestamptz);   -- same columns as live auth.users
+create table auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid not null, created_at timestamptz default now());
 create function auth.jwt() returns jsonb language sql stable as $$ select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb $$;
 create function auth.uid() returns uuid language sql stable as $$ select nullif(auth.jwt() ->> 'sub', '')::uuid $$;
 grant select on auth.users to service_role;
@@ -44,6 +46,8 @@ create unique index staff_email_unique on public.staff (lower(email)) where emai
 create table public.platform_admins (user_id uuid primary key references auth.users(id) on delete cascade);
 create table public.audit_log (id uuid primary key default gen_random_uuid(), company_id uuid references public.companies(id) on delete cascade,
   actor_user_id uuid, action text not null, detail text not null default '', at timestamptz not null default now());
+create table public.subscription_payments (id bigint generated always as identity primary key, company_id uuid, payment_gateway text,
+  gateway_payment_id text, amount_minor bigint, currency_code text, paid_at timestamptz);   -- live columns (0005)
 create table public.trial_claims (user_id uuid primary key, company_id uuid, claimed_at timestamptz not null default now());
 
 create function public.my_company_ids() returns setof uuid language sql stable security definer set search_path = public as $$
@@ -89,3 +93,18 @@ create policy subs_read on public.subscriptions for select to authenticated usin
 grant select, insert, update, delete on public.staff, public.companies, public.subscriptions to authenticated;
 grant select on public.audit_log, public.plans, public.platform_admins to authenticated;
 grant execute on all functions in schema public to authenticated;
+
+-- Stand-ins for the live pieces migration 0010 (3-day trial signup) uses, from 0005_global_foundation (17 Dec 2026).
+alter table public.companies add column if not exists outlet_type text, add column if not exists currency_code text,
+  add column if not exists currency_minor_unit smallint, add column if not exists currency_symbol text, add column if not exists locale text,
+  add column if not exists timezone text, add column if not exists date_format text, add column if not exists tax_system text,
+  add column if not exists tax_label text, add column if not exists prices_include_tax boolean, add column if not exists receipt_title text;
+alter table public.subscriptions add column if not exists trial_ends_at timestamptz;
+create table if not exists public.country_defaults (country_code text primary key, currency_code text, currency_minor_unit smallint,
+  currency_symbol text, locale text, default_timezone text, date_format text, tax_system text, tax_label text, prices_include_tax boolean,
+  receipt_title text, default_taxes jsonb not null default '[]'::jsonb);
+create table if not exists public.tax_rates (id uuid primary key default gen_random_uuid(), company_id uuid, name text, rate_bp integer,
+  components jsonb, is_default boolean);
+create or replace function public.taxes_total_bp(t jsonb) returns integer language sql immutable as $$
+  select coalesce(sum((x ->> 'bp')::int), 0)::int from jsonb_array_elements(coalesce(t, '[]'::jsonb)) x $$;
+create or replace function public.create_company(p_name text, p_gstin text, p_fssai text) returns uuid language sql as $$ select null::uuid $$;   -- the old v1 signup that 0010 closes
