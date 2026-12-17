@@ -5,11 +5,16 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 P="psql -v ON_ERROR_STOP=1 -q -t"
-$P -f tests/00_stubs.sql >/dev/null 2>&1
-$P -f tests/01_vault_stub.sql >/dev/null 2>&1
-for m in migrations/00*.sql; do $P -f "$m" >/dev/null; $P -f "$m" >/dev/null; done
 fail=0
-for t in tests/10_backend_tests.sql tests/20_payments_tests.sql; do
+build() {
+  $P -f tests/00_stubs.sql >/dev/null 2>&1
+  $P -f tests/01_vault_stub.sql >/dev/null 2>&1
+  for m in migrations/00*.sql; do $P -f "$m" >/dev/null; $P -f "$m" >/dev/null; done
+}
+# 10 and 20 share one database (20 uses the shops 10 makes); 30 gets a fresh one, so their people never clash.
+build
+for t in tests/10_backend_tests.sql tests/20_payments_tests.sql tests/30_founder_portal_tests.sql; do
+  if [ "$t" = tests/30_founder_portal_tests.sql ]; then build; fi
   out=$($P -f "$t" 2>&1 | grep -E "PASS|FAIL|passed|ERROR" || true)
   echo "== $t"; echo "$out"
   echo "$out" | grep -q " 0 failed" || fail=1
