@@ -65,13 +65,15 @@ select pg_temp.ok('staff changes are in the audit log', (select count(*) from pu
 reset role;
 
 -- ======== C4: unconfirmed email cannot claim a staff place
+-- Since 0014 (24 Dec 2026) claim_staff is closed to the API (devices join by KIRO QR). Its rules are still checked here,
+-- run as the database owner, because it will reopen for phone OTP.
 select pg_temp.as_user('00000000-0000-0000-0000-0000000000c1'); set role authenticated;
+select pg_temp.refused('MUST REFUSE: claim_staff through the API (closed in 0014)', $q$select public.claim_staff()$q$);
+reset role;
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000c1');
 select pg_temp.ok('MUST REFUSE: unconfirmed email claims a staff place (0 claimed)', public.claim_staff() = 0);
-reset role;
 update auth.users set email_confirmed_at = now() where id = '00000000-0000-0000-0000-0000000000c1';
-select pg_temp.as_user('00000000-0000-0000-0000-0000000000c1'); set role authenticated;
 select pg_temp.ok('after confirming the email, the place is claimed', public.claim_staff() = 1);
-reset role;
 
 -- ======== PINs
 select pg_temp.as_user('00000000-0000-0000-0000-0000000000a1'); set role authenticated;
