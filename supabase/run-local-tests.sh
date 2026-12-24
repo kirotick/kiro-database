@@ -13,8 +13,8 @@ build() {
 }
 # 10 and 20 share one database (20 uses the shops 10 makes); 30 gets a fresh one, so their people never clash.
 build
-for t in tests/10_backend_tests.sql tests/20_payments_tests.sql tests/30_founder_portal_tests.sql tests/40_team_role_tests.sql tests/50_shop_numbers_tests.sql tests/60_qr_devices_tests.sql tests/70_phonepe_tests.sql; do
-  case "$t" in tests/30_*|tests/40_*|tests/50_*|tests/60_*|tests/70_*) build; [ "$t" = tests/70_phonepe_tests.sql ] && $P -f tests/10_backend_tests.sql >/dev/null 2>&1;; esac
+for t in tests/10_backend_tests.sql tests/20_payments_tests.sql tests/30_founder_portal_tests.sql tests/40_team_role_tests.sql tests/50_shop_numbers_tests.sql tests/60_qr_devices_tests.sql tests/70_phonepe_tests.sql tests/80_account_deletion_tests.sql; do
+  case "$t" in tests/30_*|tests/40_*|tests/50_*|tests/60_*|tests/70_*|tests/80_*) build; [ "$t" = tests/70_phonepe_tests.sql ] && $P -f tests/10_backend_tests.sql >/dev/null 2>&1;; esac
   out=$($P -f "$t" 2>&1 | grep -E "PASS|FAIL|passed|ERROR" || true)
   echo "== $t"; echo "$out"
   echo "$out" | grep -q " 0 failed" || fail=1
