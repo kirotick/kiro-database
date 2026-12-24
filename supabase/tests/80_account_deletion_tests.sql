@@ -109,5 +109,42 @@ select pg_temp.as_user('00000000-0000-0000-0000-0000000000f1'); set role authent
 select pg_temp.refused('MUST REFUSE: KIRO founder deletes own account from the app', $q$ select public.request_account_deletion() $q$);
 reset role;
 
+-- ===== App review codes (Apple 2.1, Google Play app access)
+insert into public.companies (id, name, country_code) values ('cccccccc-0000-0000-0000-000000000001','KIRO App Review','IN');
+insert into public.staff (company_id, email, name, role) values ('cccccccc-0000-0000-0000-000000000001','review@kirobill.com','Review owner','owner');
+insert into auth.users (id) values ('00000000-0000-0000-0000-0000000000d1'),('00000000-0000-0000-0000-0000000000d2'),('00000000-0000-0000-0000-0000000000d3');
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000a1'); set role authenticated;
+select pg_temp.refused('MUST REFUSE: a shop owner makes a review code', $q$ select public.admin_review_code('cccccccc-0000-0000-0000-000000000001', 30, 'test') $q$);
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000f1');
+select pg_temp.refused('MUST REFUSE: review code for a real shop (it has a linked device)', $q$ select public.admin_review_code('bbbbbbbb-0000-0000-0000-000000000001', 30, 'test') $q$);
+select pg_temp.refused('MUST REFUSE: review code for more than 30 days', $q$ select public.admin_review_code('cccccccc-0000-0000-0000-000000000001', 31, 'test') $q$);
+create temp table rv as select public.admin_review_code('cccccccc-0000-0000-0000-000000000001', 30, 'App Store review') j;
+select pg_temp.ok('founder: review code made, KIRO1 format, 25 devices, 30 days', (select j ->> 'code' from rv) ~ '^KIRO1:KR-IN-[0-9]{5,}:[A-Za-z0-9_-]{32}$'
+  and (select (j ->> 'max_devices')::int from rv) = 25 and (select (j ->> 'expires_at')::timestamptz from rv) > now() + interval '29 days');
+grant select on rv to public;
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000d1', 'aal1');
+create temp table c1 as select public.claim_device_invite((select j ->> 'code' from rv)) j;
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000d2', 'aal1');
+create temp table c2 as select public.claim_device_invite((select j ->> 'code' from rv)) j;
+select pg_temp.ok('two reviewer devices both get in, as owners of the review shop only', (select j ->> 'ok' from c1) = 'true' and (select j ->> 'ok' from c2) = 'true'
+  and (select j ->> 'role' from c2) = 'owner' and (select j ->> 'company_id' from c1) = 'cccccccc-0000-0000-0000-000000000001' and (select j ->> 'name' from c2) = 'Reviewer device 2');
+select pg_temp.ok('reviewer device is linked once', (select count(*) from public.staff where user_id = '00000000-0000-0000-0000-0000000000d2') = 1);
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000d3', 'aal1');
+select pg_temp.ok('MUST REFUSE: wrong review secret', (public.claim_device_invite(regexp_replace((select j ->> 'code' from rv), '.{4}$', 'AAAA')) ->> 'ok') = 'false');
+reset role;
+update public.review_codes set expires_at = now() - interval '1 minute';
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000d3', 'aal1'); set role authenticated;
+select pg_temp.ok('MUST REFUSE: expired review code', (public.claim_device_invite((select j ->> 'code' from rv)) ->> 'ok') = 'false');
+reset role;
+update public.review_codes set expires_at = now() + interval '1 day', uses = 25;
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000d3', 'aal1'); set role authenticated;
+select pg_temp.ok('MUST REFUSE: review code used on 25 devices already', (public.claim_device_invite((select j ->> 'code' from rv)) ->> 'ok') = 'false');
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000f1');
+select public.admin_review_code_cancel('cccccccc-0000-0000-0000-000000000001', 'review done');
+reset role;
+select pg_temp.ok('cancel stops the code; portal log has make and cancel', exists (select 1 from public.review_codes where cancelled_at is not null)
+  and exists (select 1 from public.platform_admin_audit where action = 'review code made') and exists (select 1 from public.platform_admin_audit where action = 'review code cancelled'));
+select pg_temp.refused('MUST REFUSE: browser reads review codes', $q$ set local role authenticated; select * from public.review_codes $q$);
+
 select format('%s %s  %s', case when ok then 'PASS' else 'FAIL' end, name, case when ok then '' else info end) from results order by n;
 select format(' %s passed, %s failed', count(*) filter (where ok), count(*) filter (where not ok)) from results;

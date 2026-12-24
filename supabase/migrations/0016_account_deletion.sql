@@ -213,3 +213,107 @@ do $$ declare f text; begin
     execute 'grant execute on function ' || f || ' to authenticated';
   end loop;
 end $$;
+
+
+-- =====================================================================================================
+-- App review access (Apple 2.1, Google Play "App access"): reviewers must get into every screen without a
+-- 15-minute QR. The KIRO team marks ONE shop as the review shop (made in the portal as "KIRO App Review") and makes
+-- a review code for it: the same KIRO1:<shop number>:<32 letters> format, typed in the app, valid up to 30 days on
+-- up to 25 devices. Each device becomes a separate "Reviewer device N" owner of that shop only. Real shops can never
+-- get a review code: a shop that already has a linked device cannot become the review shop.
+alter table public.companies add column if not exists review_shop boolean not null default false;
+create table if not exists public.review_codes (
+  id uuid primary key default gen_random_uuid(),
+  company_id uuid not null references public.companies(id) on delete cascade,
+  secret_hash bytea not null unique,
+  expires_at timestamptz not null,
+  max_uses integer not null check (max_uses between 1 and 25),
+  uses integer not null default 0 check (uses >= 0),
+  cancelled_at timestamptz,
+  created_by uuid not null, created_at timestamptz not null default now()
+);
+alter table public.review_codes enable row level security;
+revoke all on public.review_codes from public, anon, authenticated;
+
+create or replace function public.admin_review_code(p_company uuid, p_days integer, p_reason text)
+returns jsonb language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare c public.companies; v_secret text; v_exp timestamptz;
+begin
+  perform public.portal_need(array['founder','ceo']);
+  if char_length(btrim(coalesce(p_reason, ''))) < 3 then raise exception 'invalid_input: give a reason' using errcode = '22023'; end if;
+  if p_days is null or p_days not between 1 and 30 then raise exception 'invalid_input: 1 to 30 days' using errcode = '22023'; end if;
+  select * into c from public.companies where id = p_company for update;
+  if not found then raise exception 'not_found: shop' using errcode = 'P0002'; end if;
+  if not c.review_shop then
+    if exists (select 1 from public.staff where company_id = p_company and user_id is not null) then
+      raise exception 'not_allowed: this shop already has a linked device, so it is a real shop. Make a new shop named KIRO App Review' using errcode = '42501';
+    end if;
+    update public.companies set review_shop = true where id = p_company;
+  end if;
+  update public.review_codes set cancelled_at = now() where company_id = p_company and cancelled_at is null;   -- one live code at a time
+  v_secret := translate(rtrim(encode(gen_random_bytes(24), 'base64'), '='), '+/', '-_');
+  v_exp := now() + make_interval(days => p_days);
+  insert into public.review_codes (company_id, secret_hash, expires_at, max_uses, created_by)
+  values (p_company, digest(v_secret, 'sha256'), v_exp, 25, auth.uid());
+  perform public.portal_log('review code made', c.shop_no, p_days || ' days, 25 devices. Reason: ' || left(btrim(p_reason), 200));
+  return jsonb_build_object('shop_no', c.shop_no, 'expires_at', v_exp, 'max_devices', 25, 'code', 'KIRO1:' || c.shop_no || ':' || v_secret);
+end $$;
+create or replace function public.admin_review_code_cancel(p_company uuid, p_reason text)
+returns void language plpgsql volatile security definer set search_path = public, pg_temp as $$
+begin
+  perform public.portal_need(array['founder','ceo']);
+  update public.review_codes set cancelled_at = now() where company_id = p_company and cancelled_at is null;
+  perform public.portal_log('review code cancelled', (select shop_no from public.companies where id = p_company), left(btrim(coalesce(p_reason, '')), 200));
+end $$;
+do $$ declare f text; begin
+  foreach f in array array['public.admin_review_code(uuid,integer,text)', 'public.admin_review_code_cancel(uuid,text)'] loop
+    execute 'revoke all on function ' || f || ' from public, anon';
+    execute 'grant execute on function ' || f || ' to authenticated';
+  end loop;
+end $$;
+
+-- The QR claim (0014) also accepts a review code.
+create or replace function public.claim_device_invite(p_qr text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions, pg_temp as $$
+declare v_uid uuid := auth.uid(); m text[]; v_no text; v_secret text; inv public.device_invites; rc public.review_codes; s public.staff; n int;
+begin
+  if v_uid is null then raise exception 'not_signed_in' using errcode = '28000'; end if;
+  m := regexp_match(coalesce(p_qr, ''), '^KIRO1:(KR-[A-Z]{2}-[0-9]{5,}):([A-Za-z0-9_-]{32})$');
+  if m is null then raise exception 'invalid_qr: this is not a KIRO sign-in QR' using errcode = '22023'; end if;
+  v_no := m[1]; v_secret := m[2];
+  select count(*) into n from public.device_claim_failures where shop_no = v_no and at > now() - interval '15 minutes';
+  if n >= 10 then return jsonb_build_object('ok', false, 'error', 'too_many_tries: wait 15 minutes, then ask KIRO for a new QR'); end if;
+  if exists (select 1 from public.staff where user_id = v_uid) then raise exception 'already_linked: this device is already in a shop' using errcode = '23505'; end if;
+  select i.* into inv from public.device_invites i join public.companies c on c.id = i.company_id
+    where i.secret_hash = digest(v_secret, 'sha256') and c.shop_no = v_no
+    for update of i;
+  if not found then
+    -- 0016: an App Store / Google Play review code for the KIRO review shop (many devices, up to 30 days).
+    select r.* into rc from public.review_codes r join public.companies c on c.id = r.company_id
+      where r.secret_hash = digest(v_secret, 'sha256') and c.shop_no = v_no and c.review_shop
+      for update of r;
+    if found and rc.cancelled_at is null and rc.expires_at > now() and rc.uses < rc.max_uses then
+      update public.review_codes set uses = uses + 1 where id = rc.id;
+      insert into public.staff (company_id, name, role, pin_hash, user_id)
+      values (rc.company_id, 'Reviewer device ' || (rc.uses + 1), 'owner', crypt(encode(gen_random_bytes(16), 'hex'), gen_salt('bf')), v_uid)
+      returning * into s;
+      delete from public.device_claim_failures where shop_no = v_no;
+      return jsonb_build_object('ok', true, 'company_id', s.company_id, 'shop_no', v_no, 'staff_id', s.id, 'name', s.name, 'role', s.role, 'review', true);
+    end if;
+  end if;
+  if inv.id is null or inv.used_at is not null or inv.cancelled_at is not null or inv.expires_at < now() then
+    insert into public.device_claim_failures (shop_no) values (v_no);
+    return jsonb_build_object('ok', false, 'error', 'invalid_qr: this QR has expired or was already used. Ask KIRO for a new one');
+  end if;
+  select * into s from public.staff where id = inv.staff_id for update;
+  if not s.active or s.user_id is not null then
+    insert into public.device_claim_failures (shop_no) values (v_no);
+    return jsonb_build_object('ok', false, 'error', 'invalid_qr: ask KIRO for a new QR');
+  end if;
+  update public.device_invites set used_at = now(), used_by = v_uid where id = inv.id;
+  update public.staff set user_id = v_uid where id = s.id;
+  delete from public.device_claim_failures where shop_no = v_no;
+  return jsonb_build_object('ok', true, 'company_id', s.company_id, 'shop_no', v_no, 'staff_id', s.id, 'name', s.name, 'role', s.role);
+end $$;
+revoke all on function public.claim_device_invite(text) from public, anon;
+grant execute on function public.claim_device_invite(text) to authenticated;
