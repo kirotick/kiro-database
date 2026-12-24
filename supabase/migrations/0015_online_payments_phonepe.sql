@@ -202,7 +202,7 @@ end $$;
 
 -- PhonePe's status-check schedule (Merchant Integration Checklist): first check 20-25 s after creating the payment,
 -- then every 3 s for 30 s, every 6 s for 60 s, every 10 s for 60 s, every 30 s for 60 s, then every minute.
-create or replace function public.pp_next_gap(p_age interval) returns interval language sql immutable as $$
+create or replace function public.pp_next_gap(p_age interval) returns interval language sql immutable set search_path = pg_catalog, pg_temp as $$
   select case when p_age < interval '20 seconds' then interval '20 seconds' - p_age
               when p_age < interval '50 seconds' then interval '3 seconds'
               when p_age < interval '110 seconds' then interval '6 seconds'

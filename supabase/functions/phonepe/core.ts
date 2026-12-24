@@ -255,9 +255,9 @@ async function webhook(req: Request, d: Deps, company: string): Promise<Response
 
 // Reconcile job (every minute): PhonePe payments still waiting whose next scheduled check is due.
 async function sweep(d: Deps): Promise<Response> {
-  const due = ((await rpc(d, 'pp_due', { p_limit: 50 })) as { id: string; company_id: string }[] | null) || [];
+  const due = ((await rpc(d, 'pp_due', { p_limit: 50 })) as { id: string; company_id: string; provider?: string }[] | null) || [];
   let checked = 0;
-  for (const x of due) {
+  for (const x of due.filter((y) => !y.provider || y.provider === 'phonepe')) {   // Paytm payments are checked by the paytm function
     const rows = (await rpc(d, 'pay_get_server', { p_id: x.id })) as Row[] | null;
     if (rows && rows[0]) { try { await refresh(d, rows[0], null); checked++; } catch { /* next round */ } }
   }
