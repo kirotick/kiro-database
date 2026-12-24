@@ -19,9 +19,11 @@ for t in tests/10_backend_tests.sql tests/20_payments_tests.sql tests/30_founder
   echo "== $t"; echo "$out"
   echo "$out" | grep -q " 0 failed" || fail=1
 done
-# Edge Function tests (fake PhonePe, real database): fresh build with the people from test 10.
-build; $P -f tests/10_backend_tests.sql >/dev/null 2>&1
-out=$(node --experimental-strip-types functions/tests/phonepe.test.ts 2>/dev/null | grep -E "^FAIL|passed" || true)
-echo "== functions/tests/phonepe.test.ts"; echo "$out"
-echo "$out" | grep -q " 0 failed" || fail=1
+# Edge Function tests (fake PhonePe / fake Paytm, real database): fresh build with the people from test 10.
+for ft in phonepe paytm; do
+  build; $P -f tests/10_backend_tests.sql >/dev/null 2>&1
+  out=$(node --experimental-strip-types functions/tests/$ft.test.ts 2>/dev/null | grep -E "^FAIL|passed" || true)
+  echo "== functions/tests/$ft.test.ts"; echo "$out"
+  echo "$out" | grep -q " 0 failed" || fail=1
+done
 exit $fail
