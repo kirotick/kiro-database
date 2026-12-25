@@ -290,3 +290,29 @@ export async function handle(req: Request, d: Deps): Promise<Response> {
     return reply(500, { error: 'The server had a problem. Try again.' });
   }
 }
+
+// ---------- Table QR guests (0020): called only by the server's "table" function, never by a phone ----------
+export async function guestCreate(d: Deps, company: string, p: { id: string; merchant_order_id: string }, amount: number, message: string, redirectUrl: string): Promise<{ url: string }> {
+  const c = await credsFor(d, company, null);
+  let r: HttpResult;
+  try {
+    r = await pg(d, company, c, 'POST', '/checkout/v2/pay', {
+      merchantOrderId: p.merchant_order_id, amount, expireAfter: EXPIRE_AFTER,
+      paymentFlow: { type: 'PG_CHECKOUT', message: message.slice(0, 60), merchantUrls: { redirectUrl } },
+    });
+  } catch (e) { await d.rpc('pay_mark', { p_id: p.id, p_status: 'failed', p_payment: null, p_method: null, p_amount_paid: null, p_reason: 'PhonePe not reached' }); throw e; }
+  const j = r.json || {}, url = typeof j.redirectUrl === 'string' ? j.redirectUrl : '';
+  let host = ''; try { host = new URL(url).hostname; } catch { host = ''; }
+  if (r.status !== 200 || !GW_ID.test(String(j.orderId)) || !url.startsWith('https://') || !(host === 'phonepe.com' || host.endsWith('.phonepe.com')) || url.length > 2048) {
+    await d.rpc('pay_mark', { p_id: p.id, p_status: 'failed', p_payment: null, p_method: null, p_amount_paid: null, p_reason: ppWords(r, 'Payment page not created').slice(0, 200) });
+    throw new Fail(502, 'The payment page could not be made. Please pay at the counter.');
+  }
+  const exp = Number(j.expireAt);
+  await rpc(d, 'pp_order_created', { p_id: p.id, p_order_id: String(j.orderId), p_url: url, p_expires_at: Number.isFinite(exp) ? new Date(exp).toISOString() : null });
+  return { url };
+}
+export async function guestRefresh(d: Deps, paymentId: string): Promise<void> {
+  const rows = (await rpc(d, 'pay_get_server', { p_id: paymentId })) as Row[] | null;
+  if (rows && rows[0] && rows[0].provider === 'phonepe') await refresh(d, rows[0], null);
+}
+export { Fail as PhonePeFail };

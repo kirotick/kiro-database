@@ -308,3 +308,27 @@ export async function handle(req: Request, d: Deps): Promise<Response> {
     return reply(500, { error: 'The server had a problem. Try again.' });
   }
 }
+
+// ---------- Table QR guests (0020): called only by the server's "table" function, never by a phone ----------
+// Paytm gives a UPI payment link (upi://pay?...): on the customer's own phone it opens their UPI app.
+export async function guestCreate(d: Deps, company: string, p: { id: string; merchant_order_id: string }, amount: number, invoice: string): Promise<{ upi: string }> {
+  const c = await credsFor(d, company, null);
+  let r;
+  try {
+    r = await paytmCall(d, c, '/paymentservices/qr/create', { mid: c.mid, orderId: p.merchant_order_id, amount: rupees(amount),
+      businessType: 'UPI_QR_CODE', posId: 'KIRO', imageRequired: false, invoiceDetails: invoice.slice(0, 40) });
+  } catch (e) { await d.rpc('pay_mark', { p_id: p.id, p_status: 'failed', p_payment: null, p_method: null, p_amount_paid: null, p_reason: 'Paytm not reached' }); throw e; }
+  const rb = r.body || {}, ri = rb.resultInfo || {}, qr = typeof rb.qrData === 'string' ? rb.qrData : '';
+  const am = /[?&]am=([0-9.]+)/.exec(qr);
+  if (r.http !== 200 || ri.resultStatus !== 'SUCCESS' || !/^upi:\/\/pay\?/.test(qr) || qr.length > 1024 || !/^[A-Za-z0-9_.:-]{4,100}$/.test(String(rb.qrCodeId)) || (am && paiseOf(am[1]) !== amount)) {
+    await d.rpc('pay_mark', { p_id: p.id, p_status: 'failed', p_payment: null, p_method: null, p_amount_paid: null, p_reason: ('Paytm: ' + (ri.resultMsg || 'QR not made')).slice(0, 200) });
+    throw new Fail(502, 'The payment could not be started. Please pay at the counter.');
+  }
+  await rpc(d, 'pt_qr_created', { p_id: p.id, p_qr_id: String(rb.qrCodeId), p_qr_data: qr });
+  return { upi: qr };
+}
+export async function guestRefresh(d: Deps, paymentId: string): Promise<void> {
+  const rows = (await rpc(d, 'pay_get_server', { p_id: paymentId })) as Row[] | null;
+  if (rows && rows[0] && rows[0].provider === 'paytm') await refresh(d, rows[0], null);
+}
+export { Fail as PaytmFail };

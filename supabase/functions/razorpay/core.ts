@@ -94,9 +94,9 @@ function view(r: Row) {
 }
 
 // Asks Razorpay for the link and records the answer. Never trusts anything from the phone.
-async function refresh(d: Deps, row: Row, user: string): Promise<Row> {
+async function refresh(d: Deps, row: Row, user: string | null): Promise<Row> {
   if (row.status !== 'created' || !row.gateway_link_id) return row;
-  const k = await keysFor(d, row.company_id, user);
+  const k = user ? await keysFor(d, row.company_id, user) : await guestKeys(d, row.company_id);
   const r = await rz(d, 'GET', '/v1/payment_links/' + row.gateway_link_id, k);
   if (r.status !== 200 || !r.json) throw new Fail(502, rzWords(r, 'Razorpay did not answer. Try again.'));
   const j = r.json;
@@ -116,7 +116,7 @@ async function refresh(d: Deps, row: Row, user: string): Promise<Row> {
   } else {
     return row; // created or partially_paid: still waiting
   }
-  return rowFor(d, row.id, user);
+  return user ? rowFor(d, row.id, user) : serverRow(d, row.id);
 }
 
 async function act(d: Deps, user: string, b: any) {
@@ -294,3 +294,37 @@ async function checkQr(d: Deps, q: any, user: string, force: boolean): Promise<a
   }
   return last ? last.qr : null;
 }
+// ---------- Table QR guests (0020): called only by the server's "table" function, never by a phone ----------
+// The shop's keys come from qr_keys_for (server only); the payment row was made by qr_pay_begin for the guest order.
+async function guestKeys(d: Deps, company: string): Promise<Keys> {
+  const rows = (await rpc(d, 'qr_keys_for', { p_company: company })) as (Keys & { provider: string })[] | null;
+  const k = (rows || []).filter((x) => x.provider === 'razorpay')[0];
+  if (!k) throw new Fail(409, 'Online payment is not set up for this shop.');
+  return k;
+}
+async function serverRow(d: Deps, id: string): Promise<Row> {
+  const rows = (await rpc(d, 'pay_get_server', { p_id: id })) as Row[] | null;
+  if (!rows || !rows[0]) throw new Fail(404, 'This payment was not found.');
+  return rows[0];
+}
+export async function guestCreate(d: Deps, company: string, paymentId: string, amount: number, description: string, callbackUrl: string): Promise<{ url: string }> {
+  const k = await guestKeys(d, company);
+  const r = await rz(d, 'POST', '/v1/payment_links', k, {
+    amount, currency: 'INR', accept_partial: false, reference_id: paymentId, description: description.slice(0, 200),
+    expire_by: Math.floor(d.now() / 1000) + LINK_MINUTES * 60, reminder_enable: false, notify: { sms: false, email: false },
+    callback_url: callbackUrl, callback_method: 'get', notes: { kiro_payment: paymentId, kiro_qr: '1' },
+  });
+  const j = r.json || {};
+  if (r.status !== 200 || !PLINK.test(String(j.id)) || !SHORT_URL.test(String(j.short_url)) || j.amount !== amount) {
+    await d.rpc('pay_mark', { p_id: paymentId, p_status: 'failed', p_payment: null, p_method: null, p_amount_paid: null, p_reason: rzWords(r, 'Link not created').slice(0, 200) });
+    throw new Fail(502, 'The payment page could not be made. Please pay at the counter.');
+  }
+  await rpc(d, 'pay_link_created', { p_id: paymentId, p_link: j.id, p_url: j.short_url });
+  return { url: j.short_url };
+}
+export async function guestRefresh(d: Deps, paymentId: string): Promise<void> {
+  const row = await serverRow(d, paymentId);
+  if ((row as any).provider && (row as any).provider !== 'razorpay') return;
+  await refresh(d, row, null);
+}
+export { Fail as RazorpayFail };
