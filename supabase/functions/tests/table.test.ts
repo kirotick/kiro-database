@@ -1,0 +1,190 @@
+// Tests the "table" Edge Function (table QR ordering, 0020) against the REAL local Postgres (people from 10_backend_tests.sql)
+// with PhonePe's REAL guest code and a fake PhonePe that follows PhonePe's Standard Checkout v2 API.
+// Run: node --experimental-strip-types functions/tests/table.test.ts   (PGHOST/PGPORT/PGUSER set)
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { handle, type Deps } from '../table/core.ts';
+import * as PhonePe from '../phonepe/core.ts';
+
+const A = 'aaaaaaaa-0000-0000-0000-000000000001', OWNER = '00000000-0000-0000-0000-0000000000a1';
+function sql(q: string): string { return execFileSync('psql', ['-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-c', q], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+function lit(v: unknown): string {
+  if (v === null || v === undefined) return 'null';
+  if (typeof v === 'number') return String(v);
+  if (typeof v === 'object') v = JSON.stringify(v);
+  const tag = '$q' + Math.random().toString(36).slice(2, 8) + '$'; return tag + String(v) + tag;
+}
+const SETOF = new Set(['pp_creds_for', 'pay_get_server', 'pp_find', 'qr_keys_for']);
+async function rpc(name: string, args: Record<string, unknown>) {
+  const named = Object.entries(args).map(([k, v]) => k + ' => ' + lit(v) + (v !== null && typeof v === 'object' ? '::jsonb' : '')).join(', ');
+  const q = SETOF.has(name) ? `set role service_role; select coalesce(jsonb_agg(to_jsonb(f)), '[]') from public.${name}(${named}) f;`
+    : `set role service_role; select to_jsonb(public.${name}(${named}));`;
+  try { return { data: JSON.parse(sql(q) || 'null'), error: null }; }
+  catch (e: any) { const m = String(e.stderr || e.message).match(/ERROR:\s+(.*)/); return { data: null, error: { message: m ? m[1] : 'error' } }; }
+}
+const hex = (s: string) => createHash('sha256').update(s).digest('hex');
+let pass = 0, fail = 0;
+function check(name: string, ok: boolean, info: unknown = '') { if (ok) { pass++; console.log('PASS ' + name); } else { fail++; console.log('FAIL ' + name + '  ' + JSON.stringify(info)); } }
+
+// ---------- fake PhonePe (UAT), same rules as phonepe.test.ts ----------
+const GOOD = { id: 'TESTCLIENT_KIRO1', secret: 'test-' + 's'.repeat(15) };
+let n = 0; const orders: Record<string, any> = {}; const payBodies: any[] = [];
+const fakeHttp: PhonePe.Deps['http'] = async (method, url, headers, body) => {
+  if (url === PhonePe.PHONEPE.test.auth) {
+    const f = new URLSearchParams(body || '');
+    if (f.get('client_id') !== GOOD.id || f.get('client_secret') !== GOOD.secret) return { status: 401, json: { code: 'UNAUTHORIZED' } };
+    return { status: 200, json: { access_token: 'eyTOKEN' + String(++n).padStart(6, '0'), expires_at: Math.floor(Date.now() / 1000) + 3600 } };
+  }
+  const path = url.slice(PhonePe.PHONEPE.test.pg.length);
+  if (method === 'POST' && path === '/checkout/v2/pay') {
+    const b = JSON.parse(body || '{}'); payBodies.push(b);
+    if (orders[b.merchantOrderId]) return { status: 417, json: { code: 'DUPLICATE_ORDER' } };
+    const orderId = 'OMO' + String(++n).padStart(10, '0');
+    orders[b.merchantOrderId] = { orderId, amount: b.amount, state: 'PENDING', payments: [] };
+    return { status: 200, json: { orderId, state: 'PENDING', expireAt: Date.now() + 900000, redirectUrl: 'https://mercury-uat.phonepe.com/transact/uat_v2?token=tk' + n } };
+  }
+  const m = path.match(/^\/checkout\/v2\/order\/([^/]+)\/status$/);
+  if (method === 'GET' && m) {
+    const o = orders[decodeURIComponent(m[1])]; if (!o) return { status: 404, json: {} };
+    return { status: 200, json: { orderId: o.orderId, state: o.state, amount: o.amount, paymentDetails: o.payments } };
+  }
+  return { status: 404, json: {} };
+};
+const ppDeps: PhonePe.Deps = { getUserId: async () => null, rpc, http: fakeHttp, sha256hex: async (s) => hex(s), now: () => Date.now(), functionUrl: 'https://x/functions/v1/phonepe', cronSecret: '' };
+const created: any[] = [];
+const deps: Deps = {
+  rpc, sha256hex: async (s) => hex(s), siteUrl: 'https://www.kirobill.com',
+  async createPay(provider, x) { created.push({ provider, ...x }); if (provider !== 'phonepe') throw new Error('only phonepe in this test'); return PhonePe.guestCreate(ppDeps, x.company, { id: x.paymentId, merchant_order_id: x.merchantOrderId! }, x.amount, x.label, x.returnUrl); },
+  async refreshPay(provider, id) { if (provider === 'phonepe') await PhonePe.guestRefresh(ppDeps, id); },
+};
+async function call(body: unknown, method = 'POST') {
+  const r = await handle(new Request('https://x/functions/v1/table', { method, headers: { 'Content-Type': 'application/json' }, body: method === 'POST' ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined }), deps);
+  return { status: r.status, json: method === 'OPTIONS' ? null : await r.json() };
+}
+function publish(mode: string, menu: any, enabled = true) {
+  const claims = JSON.stringify({ sub: OWNER, role: 'authenticated' });
+  return JSON.parse(sql(`select set_config('request.jwt.claims', ${lit(claims)}, false); set role authenticated; select public.qr_publish('${A}', ${enabled}, '${mode}', ${lit(menu)}::jsonb, '[{"tableId":"t1","name":"T1","area":"Hall"},{"tableId":"t2","name":"T2","area":"Hall"}]'::jsonb);`).split('\n').pop()!);
+}
+const GST5 = [{ code: 'CGST', bp: 250 }, { code: 'SGST', bp: 250 }];
+const MENU = { cats: [{ id: 'c1', name: 'Dosa' }], ctx: { regime: 'regular', pricesIncludeTax: false, roundToRupee: true },
+  items: [{ id: 'i1', catId: 'c1', name: 'Masala Dosa', pricePaise: 12000, foodType: 'veg', tax: GST5, taxRateId: 'gst5', taxRateName: 'GST 5%', variants: [] },
+          { id: 'i2', catId: 'c1', name: 'Coffee', pricePaise: 4000, tax: GST5, variants: [{ name: 'Small', pricePaise: 4000 }, { name: 'Large', pricePaise: 6000 }] },
+          { id: 'i3', catId: 'c1', name: 'Rava Dosa', pricePaise: 13000, tax: GST5, variants: [], soldOut: true },
+          { id: 'i4', catId: 'c1', name: 'Odd price', pricePaise: 12345, tax: GST5, variants: [] }] };
+const KEY = 'k'.repeat(30), KEY2 = 'z'.repeat(30);
+
+// ---------- engine copy matches the app ----------
+const APP = process.env.KIRO_POS_HTML || '/home/claude/kiro-pos/source/src/html/20-body-and-small-scripts.html';
+if (existsSync(APP)) {
+  const html = readFileSync(APP, 'utf8'), mine = readFileSync(new URL('../table/engine.ts', import.meta.url), 'utf8');
+  const s = html.indexOf('/*\n * KIRO billing engine.'), e = html.indexOf('    valid: valid\n  };\n});', s) + '    valid: valid\n  };\n});'.length;
+  check('server bill engine is an exact copy of the app\'s', s > 0 && mine.includes(html.slice(s, e)));
+} else console.log('SKIP engine copy check (app repository not next to this one)');
+
+// ---------- staff mode ----------
+const tables = publish('staff', MENU).tables, T1 = tables.find((t: any) => t.tableId === 't1').token;
+let r = await call({ action: 'menu', token: 'ABCDEFGHJKLMNPQRSTUV' });
+check('unknown QR: plain message, 404', r.status === 404 && /not valid/.test(r.json.error), r);
+r = await call({ action: 'menu', token: T1 });
+check('menu: shop, table, 4 dishes, sold-out marked', r.status === 200 && r.json.shop === 'Shop A' && r.json.table === 'T1' && r.json.items.length === 4 && r.json.items[2].soldOut === true, r);
+check('menu does not send tax setup or ids of other tables', !JSON.stringify(r.json).includes('CGST') && !JSON.stringify(r.json).includes(T1), r.json);
+check('staff mode: no online payment offered', r.json.mode === 'staff' && r.json.payOnline === false);
+r = await call({ action: 'quote', token: T1, lines: [{ id: 'i1', qty: 2, pricePaise: 1 }] });
+check('quote: 2 Masala Dosa = ₹240 + ₹12 GST = ₹252 (price from phone ignored)', r.json.subtotal === 24000 && r.json.tax === 1200 && r.json.total === 25200, r);
+r = await call({ action: 'quote', token: T1, lines: [{ id: 'i4', qty: 1 }] });
+check('quote: ₹123.45 + ₹6.18 GST = ₹129.63, rounded to ₹130 like the app', r.json.total === 13000 && r.json.tax === 618 && r.json.roundOff === 37, r);
+for (const [label, lines, want] of [
+  ['sold-out dish refused', [{ id: 'i3', qty: 1 }], /sold out/],
+  ['unknown dish refused', [{ id: 'nope', qty: 1 }], /no longer on the menu/],
+  ['size needed for Coffee', [{ id: 'i2', qty: 1 }], /Choose a size/],
+  ['made-up size refused', [{ id: 'i2', qty: 1, variant: 'Huge' }], /Choose a size/],
+  ['quantity 0 refused', [{ id: 'i1', qty: 0 }], /between 1 and 50/],
+  ['quantity 51 refused', [{ id: 'i1', qty: 51 }], /between 1 and 50/],
+  ['half quantity refused', [{ id: 'i1', qty: 1.5 }], /between 1 and 50/],
+  ['empty order refused', [], /empty/],
+  ['51 lines refused', Array.from({ length: 51 }, () => ({ id: 'i1', qty: 1 })), /Too many/],
+] as const) {
+  r = await call({ action: 'order', token: T1, lines, key: KEY, idem: 'idem-' + Math.random().toString(36).slice(2, 10) });
+  check('order: ' + label, r.status >= 400 && want.test(r.json.error), r);
+}
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: 'short', idem: 'idem-aaaa1' });
+check('order: weak customer key refused', r.status === 400, r);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 2, note: 'less oil' }, { id: 'i2', qty: 1, variant: 'Large' }], note: 'Birthday', key: KEY, idem: 'idem-staff-01' });
+check('staff mode: order placed, total ₹252 + ₹63 = ₹315', r.status === 200 && r.json.status === 'placed' && r.json.total_paise === 31500 && !r.json.pay, r);
+const O1 = r.json.id;
+const row = JSON.parse(sql(`select to_jsonb(g) from public.guest_orders g where id='${O1}'`));
+check('server saved its own prices and tax, not the phone\'s', row.lines[0].unitPricePaise === 12000 && row.lines[1].unitPricePaise === 6000 && row.lines[1].variant === 'Large'
+  && row.lines[0].taxRateId === 'gst5' && row.lines[0].taxComponents.length === 2 && row.lines[0].note === 'less oil' && row.note === 'Birthday', row);
+check('only a hash of the customer key is stored', row.key_hash === hex(KEY) && !JSON.stringify(row).includes(KEY));
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 2 }], key: KEY, idem: 'idem-staff-01' });
+check('same send twice (weak network): one order', r.json.id === O1);
+r = await call({ action: 'status', id: O1, key: KEY });
+check('customer status: placed, with lines', r.json.status === 'placed' && r.json.lines.length === 2 && r.json.table === 'T1', r);
+r = await call({ action: 'status', id: O1, key: KEY2 });
+check('MUST REFUSE: someone else\'s key sees nothing', r.status === 404, r);
+
+// ---------- inclusive prices ----------
+publish('staff', { ...MENU, ctx: { regime: 'regular', pricesIncludeTax: true, roundToRupee: true } });
+r = await call({ action: 'quote', token: T1, lines: [{ id: 'i1', qty: 2 }] });
+check('prices include GST: total is the menu price (₹240)', r.json.total === 24000 && r.json.tax > 0, r);
+publish('staff', { ...MENU, ctx: { regime: 'none', pricesIncludeTax: false, roundToRupee: false } });
+r = await call({ action: 'quote', token: T1, lines: [{ id: 'i1', qty: 2 }] });
+check('shop without GST: no tax added', r.json.total === 24000 && r.json.tax === 0, r);
+
+// ---------- turned off ----------
+publish('staff', MENU, false);
+r = await call({ action: 'menu', token: T1 });
+check('turned off: customer sees "not taking orders by QR"', r.status === 409 && /not taking orders/.test(r.json.error) && r.json.shop === 'Shop A', r);
+
+// ---------- pay first (Direct KOT) ----------
+sql(`delete from public.phonepe_tokens; delete from public.shop_payment_accounts where company_id='${A}';`);
+sql(`set role service_role; select public.pp_save_account('${A}', '${OWNER}', '${GOOD.id}', 1, '${GOOD.secret}', 'test', '${'ab'.repeat(32)}');`);
+publish('pay_first', MENU);
+r = await call({ action: 'menu', token: T1 });
+check('pay first: menu says pay online', r.json.mode === 'pay_first' && r.json.payOnline === true && r.json.provider === 'phonepe', r);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 2 }], key: KEY, idem: 'idem-pay-0001' });
+check('pay first: order waits for payment, PhonePe page given', r.status === 200 && r.json.status === 'awaiting_payment' && /^https:\/\/mercury-uat\.phonepe\.com\//.test(r.json.pay && r.json.pay.url), r);
+const O2 = r.json.id;
+const body = payBodies[payBodies.length - 1];
+check('PhonePe asked for exactly ₹252, back to this order\'s page', body.amount === 25200 && body.paymentFlow.merchantUrls.redirectUrl === 'https://www.kirobill.com/t/#o=' + O2, body);
+const payRow = JSON.parse(sql(`select to_jsonb(p) from public.online_payments p where guest_order_id='${O2}'`));
+check('payment is on the shop\'s PhonePe, for the guest order, no staff member', payRow.provider === 'phonepe' && payRow.created_by === null && payRow.status === 'created', payRow);
+r = await call({ action: 'status', id: O2, key: KEY });
+check('before paying: still waiting, pay link offered again', r.json.status === 'awaiting_payment' && r.json.pay && r.json.pay.url, r);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 2 }], key: KEY, idem: 'idem-pay-0001' });
+check('same send twice: same order, same payment (no second charge)', r.json.id === O2 && sql(`select count(*) from public.online_payments where guest_order_id='${O2}'`) === '1', r);
+// customer pays on PhonePe
+const o = orders[payRow.merchant_order_id]; o.state = 'COMPLETED'; o.payments = [{ paymentMode: 'UPI_INTENT', transactionId: 'OM' + '1'.repeat(12), amount: 25200, state: 'COMPLETED' }];
+sql(`update public.online_payments set next_check_at = now() - interval '1 second' where id='${payRow.id}'`);
+r = await call({ action: 'status', id: O2, key: KEY });
+check('after paying: server checks PhonePe and the order is PAID', r.json.status === 'paid' && !r.json.pay, r);
+check('paid order now waits in the shop\'s inbox for the KOT', sql(`select status from public.guest_orders where id='${O2}'`) === 'paid');
+r = await call({ action: 'pay', id: O2, key: KEY });
+check('paying again after paid: no new payment', r.json.status === 'paid' && sql(`select count(*) from public.online_payments where guest_order_id='${O2}'`) === '1', r);
+// a payment that fails, then a new try
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i2', qty: 1, variant: 'Small' }], key: KEY2, idem: 'idem-pay-0002' });
+const O3 = r.json.id, p3 = JSON.parse(sql(`select to_jsonb(p) from public.online_payments p where guest_order_id='${O3}'`));
+orders[p3.merchant_order_id].state = 'FAILED'; orders[p3.merchant_order_id].errorCode = 'TXN_FAILED';
+sql(`update public.online_payments set next_check_at = now() - interval '1 second' where id='${p3.id}'`);
+r = await call({ action: 'status', id: O3, key: KEY2 });
+check('failed payment: order still unpaid, customer told to try again', r.json.status === 'awaiting_payment' && r.json.payFailed === true && !r.json.pay, r);
+r = await call({ action: 'pay', id: O3, key: KEY2 });
+check('try again: a new PhonePe payment page', r.json.status === 'awaiting_payment' && r.json.pay && /phonepe/.test(r.json.pay.url) && sql(`select count(*) from public.online_payments where guest_order_id='${O3}'`) === '2', r);
+// a different amount is never accepted
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: KEY2, idem: 'idem-pay-0003' });
+const O4 = r.json.id, p4 = JSON.parse(sql(`select to_jsonb(p) from public.online_payments p where guest_order_id='${O4}'`));
+orders[p4.merchant_order_id].state = 'COMPLETED'; orders[p4.merchant_order_id].payments = [{ paymentMode: 'UPI_QR', transactionId: 'OM' + '2'.repeat(12), amount: 100, state: 'COMPLETED' }];
+sql(`update public.online_payments set next_check_at = now() - interval '1 second' where id='${p4.id}'`);
+r = await call({ action: 'status', id: O4, key: KEY2 });
+check('MUST REFUSE: PhonePe shows a different amount → order NOT paid', r.json.status === 'awaiting_payment' && sql(`select status from public.guest_orders where id='${O4}'`) === 'awaiting_payment', r);
+
+// ---------- request checks ----------
+r = await call('{not json'); check('broken request → 400', r.status === 400);
+r = await call({ action: 'menu', token: T1, pad: 'x'.repeat(20000) }); check('huge request → 413', r.status === 413);
+r = await call(null, 'GET'); check('GET → 405', r.status === 405);
+r = await call({ action: 'nope' }); check('unknown action → 400', r.status === 400);
+const opt = await handle(new Request('https://x/', { method: 'OPTIONS' }), deps); check('OPTIONS → CORS', opt.headers.get('Access-Control-Allow-Origin') === '*');
+
+console.log(`${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

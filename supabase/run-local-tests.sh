@@ -13,14 +13,14 @@ build() {
 }
 # 10 and 20 share one database (20 uses the shops 10 makes); 30 gets a fresh one, so their people never clash.
 build
-for t in tests/10_backend_tests.sql tests/20_payments_tests.sql tests/30_founder_portal_tests.sql tests/40_team_role_tests.sql tests/50_shop_numbers_tests.sql tests/60_qr_devices_tests.sql tests/70_phonepe_tests.sql tests/80_account_deletion_tests.sql tests/90_licence_tests.sql tests/95_owner_otp_licence_tests.sql; do
-  case "$t" in tests/30_*|tests/40_*|tests/50_*|tests/60_*|tests/70_*|tests/80_*|tests/90_*|tests/95_*) build; [ "$t" = tests/70_phonepe_tests.sql ] && $P -f tests/10_backend_tests.sql >/dev/null 2>&1;; esac
+for t in tests/10_backend_tests.sql tests/20_payments_tests.sql tests/30_founder_portal_tests.sql tests/40_team_role_tests.sql tests/50_shop_numbers_tests.sql tests/60_qr_devices_tests.sql tests/70_phonepe_tests.sql tests/80_account_deletion_tests.sql tests/90_licence_tests.sql tests/95_owner_otp_licence_tests.sql tests/96_table_qr_tests.sql; do
+  case "$t" in tests/30_*|tests/40_*|tests/50_*|tests/60_*|tests/70_*|tests/80_*|tests/90_*|tests/95_*|tests/96_*) build; case "$t" in tests/70_*|tests/96_*) $P -f tests/10_backend_tests.sql >/dev/null 2>&1;; esac;; esac
   out=$($P -f "$t" 2>&1 | grep -E "PASS|FAIL|passed|ERROR" || true)
   echo "== $t"; echo "$out"
   echo "$out" | grep -q " 0 failed" || fail=1
 done
 # Edge Function tests (fake PhonePe / fake Paytm, real database): fresh build with the people from test 10.
-for ft in phonepe paytm razorpay team bill_qr; do
+for ft in phonepe paytm razorpay team bill_qr table; do
   build; $P -f tests/10_backend_tests.sql >/dev/null 2>&1
   out=$(node --experimental-strip-types functions/tests/$ft.test.ts 2>/dev/null | grep -E "^FAIL|passed" || true)
   echo "== functions/tests/$ft.test.ts"; echo "$out"
