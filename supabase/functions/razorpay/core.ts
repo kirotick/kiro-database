@@ -13,6 +13,7 @@ export interface Deps {
   rpc(name: string, args: Record<string, unknown>): Promise<RpcResult>;
   razorpay(method: 'GET' | 'POST', path: string, keyId: string, keySecret: string, body?: unknown): Promise<RzResult>;
   now(): number; // ms
+  image?(url: string): Promise<string | null>;   // the QR picture as a data: URL (printing on the bill)
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -180,6 +181,59 @@ async function act(d: Deps, user: string, b: any) {
       // Could not cancel: most often the customer has just paid. Ask Razorpay what really happened.
       return view(await refresh(d, row, user));
     }
+    case 'bill_qr': {
+      const company = String(b.company_id || ''), billRef = String(b.bill_ref || ''), amount = b.amount_paise;
+      if (!UUID.test(company)) throw new Fail(400, 'Shop is missing.');
+      if (!BILL_REF.test(billRef)) throw new Fail(400, 'Bill is missing.');
+      if (!Number.isSafeInteger(amount) || amount < 100 || amount > 50000000) throw new Fail(400, 'A bill QR must be between ₹1 and ₹5,00,000.');
+      const k = await qrKeys(d, company, user);
+      const st = (await rpc(d, 'bq_begin', { p_company: company, p_user: user, p_bill_ref: billRef, p_invoice: b.invoice_no == null ? null : String(b.invoice_no).slice(0, 40),
+        p_table: String(b.table || '').slice(0, 40), p_captain_id: b.captain_id == null ? null : String(b.captain_id).slice(0, 64),
+        p_captain_name: String(b.captain_name || '').slice(0, 60), p_amount: amount, p_mode: k.mode })) as any;
+      if (st.reuse) return { ...st.qr, imageData: st.qr.imageUrl && d.image ? await safeImage(d, st.qr.imageUrl) : null };
+      if (st.close_old) { try { await rz(d, 'POST', '/v1/payments/qr_codes/' + encodeURIComponent(st.close_old) + '/close', k, {}); } catch { /* closed in KIRO already */ } }
+      const r = await rz(d, 'POST', '/v1/payments/qr_codes', k, {
+        type: 'upi_qr', name: ('Bill ' + (b.invoice_no || billRef)).slice(0, 60), usage: 'multiple_use', fixed_amount: false,
+        description: ('Bill ' + (b.invoice_no || billRef) + (b.table ? ' · ' + String(b.table).slice(0, 40) : '')).slice(0, 200),
+        notes: { kiro_bill_qr: st.id, kiro_bill: billRef },
+      });
+      const j = r.json || {};
+      if (r.status !== 200 || !QR_ID.test(String(j.id)) || j.fixed_amount !== false || !SHORT_URL.test(String(j.image_url))) {
+        await d.rpc('bq_failed', { p_id: st.id, p_reason: rzWords(r, 'QR not created').slice(0, 200) });
+        throw new Fail(502, r.status === 401 ? 'Razorpay no longer accepts this shop’s keys. The owner should connect Razorpay again.'
+          : /not enabled|not activated|feature/i.test(rzWords(r, '')) ? 'UPI QR codes are not switched on for this Razorpay account. Ask Razorpay Support to enable QR Codes.'
+          : rzWords(r, 'Razorpay could not make the bill QR. Try again.'));
+      }
+      const qr = (await rpc(d, 'bq_created', { p_id: st.id, p_qr: j.id, p_image: j.image_url })) as any;
+      return { ...qr, imageData: d.image ? await safeImage(d, j.image_url) : null };
+    }
+    case 'bill_qr_status': {
+      const id = String(b.id || '');
+      if (!UUID.test(id)) throw new Fail(400, 'Bill QR is missing.');
+      const q = await qrFor(d, id, user);
+      return (await checkQr(d, q, user, !!b.force)) || q;
+    }
+    case 'bill_qr_monitor': {
+      const company = String(b.company_id || '');
+      if (!UUID.test(company)) throw new Fail(400, 'Shop is missing.');
+      let m = (await rpc(d, 'bq_monitor', { p_company: company, p_user: user })) as any;
+      // Ask Razorpay about up to 8 waiting QRs whose turn has come (the schedule is kept per QR in the database).
+      const waiting = (m.qrs || []).filter((q: any) => q.status === 'open' || q.status === 'partly_paid').slice(0, 8);
+      let changed = false;
+      for (const q of waiting) { try { const r2 = await checkQr(d, await qrFor(d, q.id, user), user, false); if (r2) changed = true; } catch { /* next round */ } }
+      if (changed) m = await rpc(d, 'bq_monitor', { p_company: company, p_user: user });
+      return m;
+    }
+    case 'bill_qr_close': {
+      const id = String(b.id || ''), reason = String(b.reason || '').trim();
+      if (!UUID.test(id)) throw new Fail(400, 'Bill QR is missing.');
+      const q = (await rpc(d, 'bq_close', { p_id: id, p_user: user, p_reason: reason })) as any;
+      if (q.gateway_qr_id) {
+        const k = await qrKeys(d, (await qrFor(d, id, user)).company_id, user);
+        try { await rz(d, 'POST', '/v1/payments/qr_codes/' + encodeURIComponent(q.gateway_qr_id) + '/close', k, {}); } catch { /* closed in KIRO; Razorpay may still show it */ }
+      }
+      return q;
+    }
     default:
       throw new Fail(400, 'Unknown action.');
   }
@@ -203,4 +257,40 @@ export async function handle(req: Request, d: Deps): Promise<Response> {
     if (e instanceof Fail) return reply(e.status, { error: e.message });
     return reply(500, { error: 'The server had a problem. Try again.' });
   }
+}
+
+// ---------- Bill QR with tips (0021) ----------
+const QR_ID = /^qr_[A-Za-z0-9]{6,40}$/;
+async function qrKeys(d: Deps, company: string, user: string): Promise<Keys> {
+  const rows = (await rpc(d, 'bq_keys_for', { p_company: company, p_user: user })) as Keys[] | null;
+  const k = rows && rows[0];
+  if (!k) throw new Fail(409, 'Razorpay is not connected for this shop. The owner connects it in Settings → Business → Online payments.');
+  return k;
+}
+async function safeImage(d: Deps, url: string): Promise<string | null> {
+  try { const x = d.image ? await d.image(url) : null; return x && /^data:image\/(png|jpeg|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(x) && x.length < 800000 ? x : null; } catch { return null; }
+}
+async function qrFor(d: Deps, id: string, user: string): Promise<any> {
+  const q = await rpc(d, 'bq_get', { p_id: id, p_user: user });
+  if (!q) throw new Fail(404, 'This bill QR was not found for your shop.');
+  return q;
+}
+// Ask Razorpay for the QR's payments (only when its turn has come, or forced) and record each captured one once.
+// When the bill is paid the QR is closed at Razorpay, so it takes no more money.
+async function checkQr(d: Deps, q: any, user: string, force: boolean): Promise<any | null> {
+  if (!(q.status === 'open' || q.status === 'partly_paid') || !q.gateway_qr_id) return null;
+  if (!force && !(await rpc(d, 'bq_take_check', { p_id: q.id }))) return null;
+  const k = await qrKeys(d, q.company_id, user);
+  const r = await rz(d, 'GET', '/v1/payments/qr_codes/' + encodeURIComponent(q.gateway_qr_id) + '/payments?count=100', k);
+  if (r.status !== 200 || !r.json || !Array.isArray(r.json.items)) return null;
+  let last: any = null;
+  for (const p of r.json.items) {
+    if (!p || p.status !== 'captured' || !PAY_ID.test(String(p.id)) || !Number.isSafeInteger(p.amount) || p.amount <= 0 || (p.currency && p.currency !== 'INR')) continue;
+    last = await rpc(d, 'bq_credit', { p_id: q.id, p_payment: p.id, p_amount: p.amount, p_method: String(p.method || 'upi').slice(0, 20),
+      p_paid_at: Number.isFinite(p.created_at) ? new Date(p.created_at * 1000).toISOString() : null });
+  }
+  if (last && last.qr && last.qr.status === 'paid') {
+    try { await rz(d, 'POST', '/v1/payments/qr_codes/' + encodeURIComponent(q.gateway_qr_id) + '/close', k, {}); } catch { /* the next check closes it */ }
+  }
+  return last ? last.qr : null;
 }

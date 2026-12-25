@@ -36,4 +36,15 @@ Deno.serve((req) => handle(req, {
     return { status: res.status, json };
   },
   now: () => Date.now(),
+  // The bill QR picture from Razorpay's image link, as a data: URL for printing (at most 500 KB, images only).
+  async image(url) {
+    if (!/^https:\/\/[A-Za-z0-9.-]+\//.test(url)) return null;
+    const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(10000) });
+    const type = (res.headers.get('content-type') || '').split(';')[0].trim();
+    if (!res.ok || !/^image\/(png|jpeg|svg\+xml)$/.test(type)) return null;
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > 500000) return null;
+    let s = ''; for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    return 'data:' + type + ';base64,' + btoa(s);
+  },
 }));
