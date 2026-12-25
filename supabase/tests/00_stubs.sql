@@ -16,7 +16,8 @@ grant usage on schema public, auth, extensions to anon, authenticated, service_r
 grant all on all functions in schema extensions to anon, authenticated, service_role;
 
 create table auth.users (id uuid primary key, email text, email_confirmed_at timestamptz, phone text,
-  created_at timestamptz default now(), last_sign_in_at timestamptz, banned_until timestamptz);   -- same columns as live auth.users
+  created_at timestamptz default now(), last_sign_in_at timestamptz, banned_until timestamptz,
+  phone_confirmed_at timestamptz, is_anonymous boolean not null default false);   -- same columns as live auth.users
 create table auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid not null, created_at timestamptz default now());
 create function auth.jwt() returns jsonb language sql stable as $$ select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb $$;
 create function auth.uid() returns uuid language sql stable as $$ select nullif(auth.jwt() ->> 'sub', '')::uuid $$;
