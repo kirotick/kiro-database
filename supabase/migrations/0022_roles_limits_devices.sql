@@ -11,7 +11,8 @@
 --    devices and the link/unlink history, and can unlink a lost phone (with a reason, in the activity log).
 --    An unlinked device loses access at once: every rule checks the person's link on each request.
 -- Branch-level rules come with Phase 3 (cloud sync): until then branches exist only on the devices.
--- Needs 0007, 0014, 0020. Safe to run twice.
+-- 4. Plan features (table QR, bill QR) are decided on the server in plans.features.
+-- Needs 0007, 0014, 0020, 0021. Safe to run twice.
 
 -- ---------------------------------------------------------------- 1. roles
 alter table public.staff drop constraint if exists staff_role_check;
@@ -242,3 +243,72 @@ begin
 end $$;
 revoke all on function public.owner_unlink_device(uuid, text) from public, anon;
 grant execute on function public.owner_unlink_device(uuid, text) to authenticated;
+
+-- ---------------------------------------------------------------- 4. plan features, decided on the server
+-- Which plan includes which extra feature lives in ONE place: plans.features. The KIRO team can move a feature between
+-- plans without an app release, and every phone and server rule follows at once.
+-- KIRO decision 26 Dec 2026 (owner: "do which is correct for a large number of users"): Basic is the counter plan,
+-- so Table QR ordering and Bill QR with tips are in Pro and Custom.
+alter table public.plans add column if not exists features text[] not null default '{}';
+update public.plans set features = array['table_qr','bill_qr'] where code in ('pro','custom') and not (features @> array['table_qr','bill_qr']);
+
+create or replace function public.plan_has(p_company uuid, p_feature text) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select exists (select 1 from public.subscriptions s join public.plans p on p.code = s.plan_code
+                  where s.company_id = p_company and p_feature = any (p.features)) and public.company_active(p_company) $$;
+revoke all on function public.plan_has(uuid, text) from public, anon;
+grant execute on function public.plan_has(uuid, text) to authenticated;
+
+-- plan_limits also lists the plan's features, so the app shows the right screens.
+create or replace function public.plan_limits(p_company uuid) returns jsonb
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare s public.subscriptions; p public.plans; n int;
+begin
+  if public.my_role_in(p_company) is null and not public.is_platform_admin() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  select * into s from public.subscriptions where company_id = p_company;
+  select * into p from public.plans where code = s.plan_code;
+  select count(*) into n from public.staff where company_id = p_company and active;
+  return jsonb_build_object('plan', s.plan_code, 'plan_name', p.name, 'status', s.status, 'active', public.company_active(p_company),
+    'max_logins', p.max_logins, 'logins_used', n,
+    'max_outlets', case when s.plan_code = 'custom' then coalesce(s.outlets, 1) else p.max_outlets end,
+    'features', to_jsonb(coalesce(p.features, '{}')));
+end $$;
+
+-- Turning table QR on, a customer's QR order, and a new bill QR all need the plan to include it.
+create or replace function public.tg_plan_feature() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare v_feat text := tg_argv[0]; v_name text := tg_argv[1];
+begin
+  if tg_table_name = 'qr_shops' then
+    if not (to_jsonb(new) ->> 'enabled')::boolean then return new; end if;   -- switching it off is always allowed
+  end if;
+  if not public.plan_has(new.company_id, v_feat) then
+    raise exception 'plan_feature: % is in the Pro plan. Move to Pro to use it.', v_name using errcode = '42501';
+  end if;
+  return new;
+end $$;
+revoke all on function public.tg_plan_feature() from public, anon, authenticated;
+drop trigger if exists qr_shops_plan on public.qr_shops;
+create trigger qr_shops_plan before insert or update of enabled on public.qr_shops for each row execute function public.tg_plan_feature('table_qr', 'Table QR ordering');
+drop trigger if exists guest_orders_plan on public.guest_orders;
+create trigger guest_orders_plan before insert on public.guest_orders for each row execute function public.tg_plan_feature('table_qr', 'Table QR ordering');
+drop trigger if exists bill_qrs_plan on public.bill_qrs;
+create trigger bill_qrs_plan before insert on public.bill_qrs for each row execute function public.tg_plan_feature('bill_qr', 'Bill QR with tips');
+
+-- A shop whose plan no longer includes table QR shows customers "not taking orders by QR" instead of a menu.
+create or replace function public.qr_lookup(p_token text)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare t public.qr_tables; s public.qr_shops; c public.companies; v_provider text;
+begin
+  if coalesce(p_token, '') !~ '^[2-9A-HJ-NP-Z]{20}$' then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
+  select * into t from public.qr_tables where token = p_token and active;
+  if not found then return jsonb_build_object('ok', false, 'error', 'not_found'); end if;
+  select * into s from public.qr_shops where company_id = t.company_id;
+  select * into c from public.companies where id = t.company_id;
+  if s.company_id is null or not s.enabled or not public.company_active(t.company_id) or not public.plan_has(t.company_id, 'table_qr') then
+    return jsonb_build_object('ok', false, 'error', 'off', 'shop', c.name);
+  end if;
+  select provider into v_provider from public.shop_payment_accounts where company_id = t.company_id;
+  return jsonb_build_object('ok', true, 'company_id', t.company_id, 'shop', c.name, 'qr_table_id', t.id, 'table_id', t.table_id,
+    'table', t.name, 'area', t.area, 'mode', s.mode, 'menu', s.menu, 'provider', v_provider);
+end $$;

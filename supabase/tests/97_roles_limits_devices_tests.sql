@@ -121,5 +121,26 @@ update public.staff set user_id = pg_temp.u(2)::uuid where name = 'Cashier';
 select pg_temp.ok('linking a device again is logged as device linked', exists (select 1 from public.audit_log where detail = 'Cashier: device linked'));
 select pg_temp.ok('MUST REFUSE: a device name or version too long', (select count(*) from public.staff where char_length(coalesce(device_name,'')) > 60 or char_length(coalesce(app_version,'')) > 20) = 0);
 
+
+-- ---------- plan features, decided on the server ----------
+create or replace function pg_temp.err(q text) returns text language plpgsql as $$ begin execute q; return null; exception when others then return sqlerrm; end $$;
+select pg_temp.ok('Pro includes Table QR and Bill QR; Basic does not', (select features @> array['table_qr','bill_qr'] from public.plans where code = 'pro') and (select features = '{}' from public.plans where code = 'basic'));
+select pg_temp.ok('MUST REFUSE: Basic shop turns on table QR ordering', pg_temp.err($q$insert into public.qr_shops (company_id, enabled, mode) values ('cccccccc-0000-0000-0000-00000000000a', true, 'staff')$q$) like 'plan_feature:%Table QR%Pro%');
+select pg_temp.ok('a Basic shop can still save table QR switched off', pg_temp.err($q$insert into public.qr_shops (company_id, enabled, mode) values ('cccccccc-0000-0000-0000-00000000000a', false, 'staff')$q$) is null);
+select pg_temp.ok('MUST REFUSE: a bill QR for a Basic shop', pg_temp.err($q$insert into public.bill_qrs (company_id, bill_ref, bill_paise, mode, created_by) values ('cccccccc-0000-0000-0000-00000000000a', 'b1', 50000, 'test', '00000000-0000-0000-0000-000000009709')$q$) like 'plan_feature:%Bill QR%');
+select pg_temp.ok('a Pro shop makes a bill QR', pg_temp.err($q$insert into public.bill_qrs (company_id, bill_ref, bill_paise, mode, created_by) values ('cccccccc-0000-0000-0000-00000000000b', 'b1', 50000, 'test', '00000000-0000-0000-0000-000000009701')$q$) is null);
+select pg_temp.ok('a Pro shop turns on table QR ordering', pg_temp.err($q$insert into public.qr_shops (company_id, enabled, mode) values ('cccccccc-0000-0000-0000-00000000000b', true, 'staff')$q$) is null);
+insert into public.qr_tables (company_id, table_id, name, token) values ('cccccccc-0000-0000-0000-00000000000b', 't1', 'T1', public.qr_new_token());
+select pg_temp.ok('customers of the Pro shop see the menu', (public.qr_lookup((select token from public.qr_tables where company_id = 'cccccccc-0000-0000-0000-00000000000b')) ->> 'ok')::boolean);
+update public.subscriptions set plan_code = 'basic' where company_id = 'cccccccc-0000-0000-0000-00000000000b';
+select pg_temp.ok('after a move to Basic, customers are told QR ordering is off (no menu)', public.qr_lookup((select token from public.qr_tables where company_id = 'cccccccc-0000-0000-0000-00000000000b')) @> '{"ok":false,"error":"off"}'::jsonb);
+select pg_temp.ok('MUST REFUSE: an order from a table after the move to Basic', pg_temp.err($q$insert into public.guest_orders (company_id, qr_table_id, table_id, table_name, lines, total_paise, mode, status, key_hash, idem)
+  select company_id, id, table_id, name, '[{"name":"Dosa","qty":1}]', 10000, 'staff', 'placed', repeat('a', 64), 'idem12345' from public.qr_tables where company_id = 'cccccccc-0000-0000-0000-00000000000b'$q$) like 'plan_feature:%');
+update public.subscriptions set plan_code = 'pro' where company_id = 'cccccccc-0000-0000-0000-00000000000b';
+update public.plans set features = array['table_qr'] where code = 'basic';
+select pg_temp.ok('the KIRO team can move a feature to Basic with no app release', pg_temp.err($q$update public.qr_shops set enabled = true where company_id = 'cccccccc-0000-0000-0000-00000000000a'$q$) is null);
+update public.plans set features = '{}' where code = 'basic';
+select pg_temp.ok('plan_limits tells the app the plan''s features', pg_temp.as_val(pg_temp.u(1), 'select public.plan_limits(''cccccccc-0000-0000-0000-00000000000b'')') -> 'features' @> '["table_qr","bill_qr"]'::jsonb);
+
 select n, case when ok then 'PASS' else 'FAIL' end as result, name, info from results order by n;
 select count(*) filter (where ok) || ' passed, ' || count(*) filter (where not ok) || ' failed' as summary from results;
