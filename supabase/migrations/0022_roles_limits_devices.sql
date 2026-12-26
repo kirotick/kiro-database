@@ -4,9 +4,8 @@
 --      auditor    : reads only. Cannot add or change anything.
 --      inventory  : records stock moves. Cannot bill or take payment.
 --    The five existing roles keep exactly what they had. A role named in no rule gets nothing (least privilege).
--- 2. Plan limits are checked by the database itself, not only by the app (owner decisions 27 Nov and 9 Dec 2026):
---      Basic 3 logins and 1 location, Pro 8 logins and 1 location, Custom no login limit and its paid outlets.
---    Adding or turning on a person past the plan's logins is refused on every path (portal, app, API).
+-- 2. Plan limits are checked by the database itself, not only by the app. Owner decision 26 Dec 2026: one plan, no login
+--    limit, outlets as paid. If a limit is ever set in plans.max_logins, it is refused on every path (portal, app, API).
 -- 3. Devices: each linked device reports when it was last seen and its app version. The owner sees the shop's linked
 --    devices and the link/unlink history, and can unlink a lost phone (with a reason, in the activity log).
 --    An unlinked device loses access at once: every rule checks the person's link on each request.
@@ -109,9 +108,10 @@ alter table public.plans add column if not exists max_logins integer;
 alter table public.plans add column if not exists max_outlets integer;
 alter table public.plans drop constraint if exists plans_limits_ok;
 alter table public.plans add constraint plans_limits_ok check ((max_logins is null or max_logins between 1 and 10000) and (max_outlets is null or max_outlets between 1 and 500));
-update public.plans set max_logins = 3, max_outlets = 1 where code = 'basic' and (max_logins is distinct from 3 or max_outlets is distinct from 1);
-update public.plans set max_logins = 8, max_outlets = 1 where code = 'pro' and (max_logins is distinct from 8 or max_outlets is distinct from 1);
-update public.plans set max_logins = null, max_outlets = null where code = 'custom' and (max_logins is not null or max_outlets is not null);
+-- Owner decision 26 Dec 2026: ONE plan, KIRO, Rs 14,999 + 18% GST a year for each outlet, with everything included and
+-- no login limit. Every plan code (old Basic, Pro, Custom) now gets the same: no login limit, outlets = the outlets the
+-- shop paid for (subscriptions.outlets). The columns stay, so the KIRO team can set a limit later without a release.
+update public.plans set max_logins = null, max_outlets = null where max_logins is not null or max_outlets is not null;
 
 -- The shop's limits and what it uses. For the shop's own people and the KIRO team.
 create or replace function public.plan_limits(p_company uuid) returns jsonb
@@ -124,7 +124,7 @@ begin
   select count(*) into n from public.staff where company_id = p_company and active;
   return jsonb_build_object('plan', s.plan_code, 'plan_name', p.name, 'status', s.status, 'active', public.company_active(p_company),
     'max_logins', p.max_logins, 'logins_used', n,
-    'max_outlets', case when s.plan_code = 'custom' then coalesce(s.outlets, 1) else p.max_outlets end);
+    'max_outlets', coalesce(p.max_outlets, s.outlets, 1));
 end $$;
 revoke all on function public.plan_limits(uuid) from public, anon;
 grant execute on function public.plan_limits(uuid) to authenticated;
@@ -247,10 +247,10 @@ grant execute on function public.owner_unlink_device(uuid, text) to authenticate
 -- ---------------------------------------------------------------- 4. plan features, decided on the server
 -- Which plan includes which extra feature lives in ONE place: plans.features. The KIRO team can move a feature between
 -- plans without an app release, and every phone and server rule follows at once.
--- KIRO decision 26 Dec 2026 (owner: "do which is correct for a large number of users"): Basic is the counter plan,
--- so Table QR ordering and Bill QR with tips are in Pro and Custom.
+-- Owner decision 26 Dec 2026: one plan with everything, so every plan code includes Table QR ordering and Bill QR
+-- with tips. The mechanism stays: a feature can be taken out of a plan here, with no release.
 alter table public.plans add column if not exists features text[] not null default '{}';
-update public.plans set features = array['table_qr','bill_qr'] where code in ('pro','custom') and not (features @> array['table_qr','bill_qr']);
+update public.plans set features = array['table_qr','bill_qr'] where not (features @> array['table_qr','bill_qr']);
 
 create or replace function public.plan_has(p_company uuid, p_feature text) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
@@ -270,7 +270,7 @@ begin
   select count(*) into n from public.staff where company_id = p_company and active;
   return jsonb_build_object('plan', s.plan_code, 'plan_name', p.name, 'status', s.status, 'active', public.company_active(p_company),
     'max_logins', p.max_logins, 'logins_used', n,
-    'max_outlets', case when s.plan_code = 'custom' then coalesce(s.outlets, 1) else p.max_outlets end,
+    'max_outlets', coalesce(p.max_outlets, s.outlets, 1),
     'features', to_jsonb(coalesce(p.features, '{}')));
 end $$;
 

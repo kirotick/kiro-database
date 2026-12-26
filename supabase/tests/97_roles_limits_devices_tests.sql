@@ -27,12 +27,12 @@ create or replace function pg_temp.u(i int) returns text language sql as $$ sele
 insert into public.companies (id, name, country_code) values
  ('cccccccc-0000-0000-0000-00000000000a','Basic Shop','IN'), ('cccccccc-0000-0000-0000-00000000000b','Pro Shop','IN'), ('cccccccc-0000-0000-0000-00000000000c','Custom Group','IN');
 insert into public.plans (code, name, price_paise_monthly, max_counters) values ('basic','Basic',0,3), ('pro','Pro',0,10), ('custom','Custom',0,999) on conflict (code) do nothing;
--- the migration's limits again, because these plan rows may be new here
-update public.plans set max_logins = 3, max_outlets = 1 where code = 'basic';
-update public.plans set max_logins = 8, max_outlets = 1 where code = 'pro';
-update public.plans set max_logins = null, max_outlets = null where code = 'custom';
+-- One plan (owner 26 Dec 2026): the real plans have no login limit. A test-only plan with a 3-login limit proves the
+-- limit still works if the KIRO team ever sets one.
+update public.plans set max_logins = null, max_outlets = null, features = array['table_qr','bill_qr'];
+insert into public.plans (code, name, price_paise_monthly, max_counters, max_logins, max_outlets, features) values ('limit3', 'Test limit', 0, 3, 3, 1, '{}') on conflict (code) do update set max_logins = 3, max_outlets = 1, features = '{}';
 insert into public.subscriptions (company_id, plan_code, status, current_period_end, outlets) values
- ('cccccccc-0000-0000-0000-00000000000a','basic','active', now() + interval '1 year', 1),
+ ('cccccccc-0000-0000-0000-00000000000a','limit3','active', now() + interval '1 year', 1),
  ('cccccccc-0000-0000-0000-00000000000b','pro','active', now() + interval '1 year', 1),
  ('cccccccc-0000-0000-0000-00000000000c','custom','active', now() + interval '1 year', 4);
 insert into public.staff (company_id, email, name, role, user_id) values
@@ -78,13 +78,14 @@ select pg_temp.ok('the owner can give someone a new role', pg_temp.as_do(pg_temp
 select pg_temp.ok('…and the new role is saved', (select role from public.staff where name = 'Kitchen') = 'auditor');
 update public.staff set role = 'kitchen' where name = 'Kitchen';
 
--- ---------- plan limits (Basic: 3 logins) ----------
+select pg_temp.ok('the real plans (Basic, Pro, Custom codes) have no login limit and include everything', not exists (select 1 from public.plans where code in ('basic','pro','custom') and (max_logins is not null or not features @> array['table_qr','bill_qr'])));
+-- ---------- a login limit, when one is set (test plan: 3 logins) ----------
 insert into public.staff (company_id, email, name, role) values ('cccccccc-0000-0000-0000-00000000000a','a2@t.in','A Two','cashier'), ('cccccccc-0000-0000-0000-00000000000a','a3@t.in','A Three','waiter');
-select pg_temp.ok('Basic shop takes its 3 logins', (select count(*) from public.staff where company_id = 'cccccccc-0000-0000-0000-00000000000a' and active) = 3);
+select pg_temp.ok('a 3-login shop takes its 3 logins', (select count(*) from public.staff where company_id = 'cccccccc-0000-0000-0000-00000000000a' and active) = 3);
 do $$ begin
   begin insert into public.staff (company_id, email, name, role) values ('cccccccc-0000-0000-0000-00000000000a','a4@t.in','A Four','kitchen');
-    perform pg_temp.ok('MUST REFUSE: a 4th login on Basic', false, 'was allowed');
-  exception when others then perform pg_temp.ok('MUST REFUSE: a 4th login on Basic', sqlerrm like 'plan_limit:%Basic%3 logins%', sqlerrm); end;
+    perform pg_temp.ok('MUST REFUSE: a 4th login on a 3-login plan', false, 'was allowed');
+  exception when others then perform pg_temp.ok('MUST REFUSE: a 4th login on a 3-login plan', sqlerrm like 'plan_limit:%Test limit%3 logins%', sqlerrm); end;
 end $$;
 select pg_temp.ok('MUST REFUSE: the owner adds a 4th login through the app too', pg_temp.as_do(pg_temp.u(9), 'insert into public.staff (company_id, email, name, role) values (''cccccccc-0000-0000-0000-00000000000a'', ''a5@t.in'', ''A Five'', ''cashier'')') like 'plan_limit:%');
 update public.staff set active = false where name = 'A Three';
@@ -93,8 +94,11 @@ select pg_temp.ok('MUST REFUSE: turning someone back on when the plan is full', 
   and not (select active from public.staff where name = 'A Three'));
 select pg_temp.ok('changing a name in a full shop still works', pg_temp.as_do(pg_temp.u(9), 'update public.staff set name = ''A Two K'' where name = ''A Two''') is null);
 insert into public.staff (company_id, email, name, role) select 'cccccccc-0000-0000-0000-00000000000c', 'c' || i || '@t.in', 'C ' || i, 'cashier' from generate_series(1, 12) i;
-select pg_temp.ok('Custom has no login limit (12 people)', (select count(*) from public.staff where company_id = 'cccccccc-0000-0000-0000-00000000000c') = 12);
-select pg_temp.ok('plan_limits shows the owner the limit and the use', pg_temp.as_val(pg_temp.u(9), 'select public.plan_limits(''cccccccc-0000-0000-0000-00000000000a'')') @> '{"plan":"basic","max_logins":3,"logins_used":3,"max_outlets":1}'::jsonb);
+update public.staff set user_id = pg_temp.u(10)::uuid, role = 'owner' where name = 'C 1';
+select pg_temp.ok('the one KIRO plan has no login limit (12 people)', (select count(*) from public.staff where company_id = 'cccccccc-0000-0000-0000-00000000000c') = 12);
+select pg_temp.ok('plan_limits shows the owner the limit and the use', pg_temp.as_val(pg_temp.u(9), 'select public.plan_limits(''cccccccc-0000-0000-0000-00000000000a'')') @> '{"plan":"limit3","max_logins":3,"logins_used":3,"max_outlets":1}'::jsonb);
+select pg_temp.ok('outlets follow what the shop paid for (4 outlets)', pg_temp.as_val(pg_temp.u(1), 'select public.plan_limits(''cccccccc-0000-0000-0000-00000000000b'')') ->> 'max_logins' is null
+  and (pg_temp.as_val(pg_temp.u(10), 'select public.plan_limits(''cccccccc-0000-0000-0000-00000000000c'')') ->> 'max_outlets')::int = 4);
 select pg_temp.ok('MUST REFUSE: plan_limits of another shop', (pg_temp.as_val(pg_temp.u(9), 'select public.plan_limits(''cccccccc-0000-0000-0000-00000000000b'')') ->> 'error') like '%not_allowed%');
 
 -- ---------- devices ----------
@@ -124,22 +128,22 @@ select pg_temp.ok('MUST REFUSE: a device name or version too long', (select coun
 
 -- ---------- plan features, decided on the server ----------
 create or replace function pg_temp.err(q text) returns text language plpgsql as $$ begin execute q; return null; exception when others then return sqlerrm; end $$;
-select pg_temp.ok('Pro includes Table QR and Bill QR; Basic does not', (select features @> array['table_qr','bill_qr'] from public.plans where code = 'pro') and (select features = '{}' from public.plans where code = 'basic'));
-select pg_temp.ok('MUST REFUSE: Basic shop turns on table QR ordering', pg_temp.err($q$insert into public.qr_shops (company_id, enabled, mode) values ('cccccccc-0000-0000-0000-00000000000a', true, 'staff')$q$) like 'plan_feature:%Table QR%Pro%');
-select pg_temp.ok('a Basic shop can still save table QR switched off', pg_temp.err($q$insert into public.qr_shops (company_id, enabled, mode) values ('cccccccc-0000-0000-0000-00000000000a', false, 'staff')$q$) is null);
-select pg_temp.ok('MUST REFUSE: a bill QR for a Basic shop', pg_temp.err($q$insert into public.bill_qrs (company_id, bill_ref, bill_paise, mode, created_by) values ('cccccccc-0000-0000-0000-00000000000a', 'b1', 50000, 'test', '00000000-0000-0000-0000-000000009709')$q$) like 'plan_feature:%Bill QR%');
+select pg_temp.ok('every real plan includes Table QR and Bill QR', (select bool_and(features @> array['table_qr','bill_qr']) from public.plans where code in ('basic','pro','custom')));
+select pg_temp.ok('MUST REFUSE: a shop whose plan lacks it turns on table QR ordering', pg_temp.err($q$insert into public.qr_shops (company_id, enabled, mode) values ('cccccccc-0000-0000-0000-00000000000a', true, 'staff')$q$) like 'plan_feature:%Table QR%Pro%');
+select pg_temp.ok('that shop can still save table QR switched off', pg_temp.err($q$insert into public.qr_shops (company_id, enabled, mode) values ('cccccccc-0000-0000-0000-00000000000a', false, 'staff')$q$) is null);
+select pg_temp.ok('MUST REFUSE: a bill QR for a shop whose plan lacks it', pg_temp.err($q$insert into public.bill_qrs (company_id, bill_ref, bill_paise, mode, created_by) values ('cccccccc-0000-0000-0000-00000000000a', 'b1', 50000, 'test', '00000000-0000-0000-0000-000000009709')$q$) like 'plan_feature:%Bill QR%');
 select pg_temp.ok('a Pro shop makes a bill QR', pg_temp.err($q$insert into public.bill_qrs (company_id, bill_ref, bill_paise, mode, created_by) values ('cccccccc-0000-0000-0000-00000000000b', 'b1', 50000, 'test', '00000000-0000-0000-0000-000000009701')$q$) is null);
 select pg_temp.ok('a Pro shop turns on table QR ordering', pg_temp.err($q$insert into public.qr_shops (company_id, enabled, mode) values ('cccccccc-0000-0000-0000-00000000000b', true, 'staff')$q$) is null);
 insert into public.qr_tables (company_id, table_id, name, token) values ('cccccccc-0000-0000-0000-00000000000b', 't1', 'T1', public.qr_new_token());
 select pg_temp.ok('customers of the Pro shop see the menu', (public.qr_lookup((select token from public.qr_tables where company_id = 'cccccccc-0000-0000-0000-00000000000b')) ->> 'ok')::boolean);
-update public.subscriptions set plan_code = 'basic' where company_id = 'cccccccc-0000-0000-0000-00000000000b';
-select pg_temp.ok('after a move to Basic, customers are told QR ordering is off (no menu)', public.qr_lookup((select token from public.qr_tables where company_id = 'cccccccc-0000-0000-0000-00000000000b')) @> '{"ok":false,"error":"off"}'::jsonb);
-select pg_temp.ok('MUST REFUSE: an order from a table after the move to Basic', pg_temp.err($q$insert into public.guest_orders (company_id, qr_table_id, table_id, table_name, lines, total_paise, mode, status, key_hash, idem)
+update public.subscriptions set plan_code = 'limit3' where company_id = 'cccccccc-0000-0000-0000-00000000000b';
+select pg_temp.ok('after a move to a plan without it, customers are told QR ordering is off (no menu)', public.qr_lookup((select token from public.qr_tables where company_id = 'cccccccc-0000-0000-0000-00000000000b')) @> '{"ok":false,"error":"off"}'::jsonb);
+select pg_temp.ok('MUST REFUSE: an order from a table after that move', pg_temp.err($q$insert into public.guest_orders (company_id, qr_table_id, table_id, table_name, lines, total_paise, mode, status, key_hash, idem)
   select company_id, id, table_id, name, '[{"name":"Dosa","qty":1}]', 10000, 'staff', 'placed', repeat('a', 64), 'idem12345' from public.qr_tables where company_id = 'cccccccc-0000-0000-0000-00000000000b'$q$) like 'plan_feature:%');
 update public.subscriptions set plan_code = 'pro' where company_id = 'cccccccc-0000-0000-0000-00000000000b';
-update public.plans set features = array['table_qr'] where code = 'basic';
-select pg_temp.ok('the KIRO team can move a feature to Basic with no app release', pg_temp.err($q$update public.qr_shops set enabled = true where company_id = 'cccccccc-0000-0000-0000-00000000000a'$q$) is null);
-update public.plans set features = '{}' where code = 'basic';
+update public.plans set features = array['table_qr'] where code = 'limit3';
+select pg_temp.ok('the KIRO team can add a feature to a plan with no app release', pg_temp.err($q$update public.qr_shops set enabled = true where company_id = 'cccccccc-0000-0000-0000-00000000000a'$q$) is null);
+update public.plans set features = '{}' where code = 'limit3';
 select pg_temp.ok('plan_limits tells the app the plan''s features', pg_temp.as_val(pg_temp.u(1), 'select public.plan_limits(''cccccccc-0000-0000-0000-00000000000b'')') -> 'features' @> '["table_qr","bill_qr"]'::jsonb);
 
 select n, case when ok then 'PASS' else 'FAIL' end as result, name, info from results order by n;
