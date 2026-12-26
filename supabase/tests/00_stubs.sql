@@ -109,3 +109,23 @@ create table if not exists public.tax_rates (id uuid primary key default gen_ran
 create or replace function public.taxes_total_bp(t jsonb) returns integer language sql immutable as $$
   select coalesce(sum((x ->> 'bp')::int), 0)::int from jsonb_array_elements(coalesce(t, '[]'::jsonb)) x $$;
 create or replace function public.create_company(p_name text, p_gstin text, p_fssai text) returns uuid language sql as $$ select null::uuid $$;   -- the old v1 signup that 0010 closes
+-- Older cloud tables, with their live rules as of 26 Dec 2026 (company_id is what the rules check). 0022 tightens the inserts.
+create table if not exists public.bills (id uuid primary key default gen_random_uuid(), company_id uuid not null references public.companies(id), total_paise bigint not null default 0);
+create table if not exists public.bill_lines (id uuid primary key default gen_random_uuid(), company_id uuid not null references public.companies(id), name text);
+create table if not exists public.payments (id uuid primary key default gen_random_uuid(), company_id uuid not null references public.companies(id), amount_paise bigint not null default 0);
+create table if not exists public.customers (id uuid primary key default gen_random_uuid(), company_id uuid not null references public.companies(id), name text);
+create table if not exists public.expenses (id uuid primary key default gen_random_uuid(), company_id uuid not null references public.companies(id), amount_paise bigint not null default 0);
+create table if not exists public.stock_movements (id uuid primary key default gen_random_uuid(), company_id uuid not null references public.companies(id), qty numeric not null default 0);
+do $$ declare t text; begin
+  foreach t in array array['bills','bill_lines','payments','customers','expenses','stock_movements'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('grant select, insert, update on public.%I to authenticated', t);
+    execute format('create policy %I on public.%I for select to authenticated using ((company_id in (select my_company_ids())) and company_active(company_id))', t || '_read', t);
+  end loop; end $$;
+create policy bills_insert on public.bills for insert to authenticated with check ((company_id in (select my_company_ids())) and company_active(company_id));
+create policy bill_lines_insert on public.bill_lines for insert to authenticated with check ((company_id in (select my_company_ids())) and company_active(company_id));
+create policy payments_insert on public.payments for insert to authenticated with check ((company_id in (select my_company_ids())) and company_active(company_id));
+create policy customers_insert on public.customers for insert to authenticated with check ((company_id in (select my_company_ids())) and company_active(company_id));
+create policy customers_update on public.customers for update to authenticated using ((company_id in (select my_company_ids())) and company_active(company_id)) with check ((company_id in (select my_company_ids())) and company_active(company_id));
+create policy expenses_insert on public.expenses for insert to authenticated with check ((company_id in (select my_company_ids())) and company_active(company_id));
+create policy stock_insert on public.stock_movements for insert to authenticated with check ((company_id in (select my_company_ids())) and company_active(company_id));
