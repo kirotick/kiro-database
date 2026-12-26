@@ -27,8 +27,13 @@ jobs:
         with: { node-version: 22 }
       - name: Deploy
         run: |
+          # A pasted key can carry a space or a line break: remove them (never printed).
+          SUPABASE_ACCESS_TOKEN="$(printf %s "$SUPABASE_ACCESS_TOKEN" | tr -d '[:space:]')"; export SUPABASE_ACCESS_TOKEN
           if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then echo "::warning::SUPABASE_ACCESS_TOKEN is not set: nothing deployed."; exit 0; fi
-          S="npx --yes supabase@2"
+          case "$SUPABASE_ACCESS_TOKEN" in sbp_*) ;; *) echo "::error::SUPABASE_ACCESS_TOKEN does not start with sbp_. Make a new key at supabase.com/dashboard/account/tokens."; exit 1;; esac
+          # Scoped keys (sbp_fc...) need a recent CLI.
+          S="npx --yes supabase@latest"
+          $S --version
           $S functions deploy razorpay --project-ref "$PROJECT_REF"
           $S functions deploy team     --project-ref "$PROJECT_REF"
           $S functions deploy phonepe  --project-ref "$PROJECT_REF" --no-verify-jwt
