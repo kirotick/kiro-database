@@ -26,6 +26,25 @@ Deno.serve((req) => handle(req, {
     return { id: null, exists: false, error: error.message };
   },
   async deleteLogin(id) { await admin.auth.admin.deleteUser(id); },
+  async createLoginWithPassword(email, password) {
+    const { data, error } = await admin.auth.admin.createUser({ email, password, email_confirm: true });
+    if (!error) return { id: data.user ? data.user.id : null, exists: false, error: null };
+    if (/already|registered|exists/i.test(error.message)) return { id: null, exists: true, error: null };
+    return { id: null, exists: false, error: error.message };
+  },
+  async setPassword(id, password) {
+    const { error } = await admin.auth.admin.updateUserById(id, { password });
+    return error ? error.message : null;
+  },
+  async serviceRpc(name, args) {
+    const { data, error } = await admin.rpc(name, args);
+    return { data, error: error ? { message: error.message } : null };
+  },
+  randomInt(max) {
+    // rejection sampling: no bias towards small numbers
+    const lim = Math.floor(4294967296 / max) * max, b = new Uint32Array(1);
+    for (;;) { crypto.getRandomValues(b); if (b[0] < lim) return b[0] % max; }
+  },
   async setupCode(email) {
     const { data, error } = await admin.auth.admin.generateLink({ type: 'recovery', email });
     return error || !data || !data.properties ? null : (data.properties.email_otp || null);
