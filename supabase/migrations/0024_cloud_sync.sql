@@ -138,3 +138,7 @@ begin
 end $$;
 revoke all on function public.pos_pull(uuid, timestamptz, integer) from public, anon;
 grant execute on function public.pos_pull(uuid, timestamptz, integer) to authenticated;
+
+-- Helpers are only used inside pos_push: nobody calls them directly.
+revoke all on function public.pos_merge_counters(jsonb, jsonb) from public, anon, authenticated;
+revoke all on function public.pos_kind_allowed(text, text) from public, anon;

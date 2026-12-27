@@ -69,6 +69,7 @@ select pg_temp.ok('MUST REFUSE: another shop''s owner', pg_temp.push(7, '[{"kind
 select pg_temp.ok('MUST REFUSE: a shop whose plan ended', pg_temp.as_val(pg_temp.u(8), 'select public.pos_push(''dddddddd-0000-0000-0000-00000000000e''::uuid, ''[{"kind":"items","id":"x","data":{},"base_version":0}]''::jsonb)') ->> 'error' like '%plan_ended%');
 select pg_temp.ok('MUST REFUSE: someone not signed in', pg_temp.as_val('00000000-0000-0000-0000-000000000000', 'select public.pos_push(''dddddddd-0000-0000-0000-00000000000a''::uuid, ''[{"kind":"items","id":"x","data":{},"base_version":0}]''::jsonb)') ->> 'error' like '%not_allowed%');
 select pg_temp.ok('MUST REFUSE: anon cannot call pos_push at all', not has_function_privilege('anon', 'public.pos_push(uuid, jsonb, text)', 'execute'));
+select pg_temp.ok('MUST REFUSE: nobody calls the counter helper directly', not has_function_privilege('anon', 'public.pos_merge_counters(jsonb, jsonb)', 'execute') and not has_function_privilege('authenticated', 'public.pos_merge_counters(jsonb, jsonb)', 'execute'));
 select pg_temp.ok('MUST REFUSE: anon cannot call pos_pull at all', not has_function_privilege('anon', 'public.pos_pull(uuid, timestamptz, integer)', 'execute'));
 
 -- ---------- versions: no silent overwrite ----------
