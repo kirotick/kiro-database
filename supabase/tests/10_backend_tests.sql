@@ -108,7 +108,9 @@ select pg_temp.ok('MUST REFUSE: an old copy (version 1) overwrites newer data: c
    from (select public.pos_push(:A::uuid, '[{"kind":"order","id":"o1","data":{"invoiceNo":"A1/2627/000001","total":1},"base_version":1}]'::jsonb) r) x));
 select pg_temp.ok('MUST REFUSE: changing a bill number', (public.pos_push(:A::uuid, '[{"kind":"order","id":"o1","data":{"invoiceNo":"A1/2627/000099"},"base_version":2}]'::jsonb) -> 'refused' -> 0 ->> 'reason') = 'bill_number_locked');
 select pg_temp.ok('MUST REFUSE: deleting a numbered bill', (public.pos_push(:A::uuid, '[{"kind":"order","id":"o1","data":{"invoiceNo":"A1/2627/000001"},"deleted":true,"base_version":2}]'::jsonb) -> 'refused' -> 0 ->> 'reason') = 'bill_number_locked');
-select pg_temp.refused('MUST REFUSE: a second device saves the same bill number', $q$select public.pos_push('aaaaaaaa-0000-0000-0000-000000000001', '[{"kind":"order","id":"o2","data":{"invoiceNo":"A1/2627/000001"},"base_version":0}]'::jsonb)$q$);
+-- 0024: refused with a reason (not an error), so the other changes in the same send still save.
+select pg_temp.ok('MUST REFUSE: a second device saves the same bill number', (public.pos_push(:A::uuid, '[{"kind":"order","id":"o2","data":{"invoiceNo":"A1/2627/000001"},"base_version":0}]'::jsonb) -> 'refused' -> 0 ->> 'reason') = 'bill_number_taken');
+select pg_temp.ok('the second bill with that number was not saved', not exists (select 1 from public.pos_records where kind = 'order' and id = 'o2'));
 select pg_temp.ok('MUST REFUSE: cashier changes the menu (role)', (public.pos_push(:A::uuid, '[{"kind":"item","id":"i1","data":{"name":"Idli","pricePaise":4000},"base_version":0}]'::jsonb) -> 'refused' -> 0 ->> 'reason') = 'role');
 select pg_temp.ok('activity log entry is added', jsonb_array_length(public.pos_push(:A::uuid, '[{"kind":"audit","id":"a1","data":{"action":"Bill paid"},"base_version":0}]'::jsonb) -> 'applied') = 1);
 select pg_temp.ok('MUST REFUSE: changing the activity log', (public.pos_push(:A::uuid, '[{"kind":"audit","id":"a1","data":{"action":"nothing"},"base_version":1}]'::jsonb) -> 'refused' -> 0 ->> 'reason') = 'audit_is_append_only');
