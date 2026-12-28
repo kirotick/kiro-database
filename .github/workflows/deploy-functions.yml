@@ -3,7 +3,7 @@ name: Deploy Edge Functions
 # they are in main, after the tests pass. Runs when main changes a function, or by hand (Actions → Deploy Edge
 # Functions → Run workflow).
 # Needs the repository secret SUPABASE_ACCESS_TOKEN (Supabase → Account → Access Tokens). Without it nothing is deployed.
-# JWT verification: OFF for phonepe, paytm, table and staff (staff: it is the sign-in itself; gateway webhooks and customers carry no Supabase token; each
+# JWT verification: OFF for phonepe, paytm, table, staff and account (staff and account: sign-in itself and the KIRO Razorpay webhook; gateway webhooks and customers carry no Supabase token; each
 # function checks every request itself); ON for razorpay and team.
 on:
   push:
@@ -41,4 +41,5 @@ jobs:
           $S functions deploy paytm    --project-ref "$PROJECT_REF" --yes --no-verify-jwt
           $S functions deploy table    --project-ref "$PROJECT_REF" --yes --no-verify-jwt
           $S functions deploy staff    --project-ref "$PROJECT_REF" --yes --no-verify-jwt
-          echo "Deployed: razorpay, team, phonepe, paytm, table, staff"
+          $S functions deploy account  --project-ref "$PROJECT_REF" --yes --no-verify-jwt
+          echo "Deployed: razorpay, team, phonepe, paytm, table, staff, account"
