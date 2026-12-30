@@ -27,7 +27,7 @@ on conflict do nothing;
 insert into auth.users (id, email, email_confirmed_at) values
  (pg_temp.u(1)::uuid, 'Ravi@Cafe.in', now()), (pg_temp.u(2)::uuid, 'new2@t.in', null), (pg_temp.u(3)::uuid, 'new3@t.in', now()),
  (pg_temp.u(4)::uuid, 's-x@staff.kirobill.com', now()), (pg_temp.u(5)::uuid, 'cash5@t.in', now());
--- Tests for 0029_device_sessions.sql: owner 3 devices, staff 1 device, owner every 30 days, signed-out sessions refused.
+-- Tests for 0029 + 0031 (30 Dec 2026): any number of devices, no monthly password, signed-out sessions refused.
 create or replace function pg_temp.as_s(u text, sid text, q text, anon boolean default false) returns jsonb language plpgsql as $$
 declare r jsonb;
 begin
@@ -60,28 +60,28 @@ select pg_temp.ok('owner device 2 signs in', pg_temp.claim(1, 2, 'dev-owner-2')-
 select pg_temp.ok('owner device 3 signs in', pg_temp.claim(1, 3, 'dev-owner-3')->>'ok' = 'true');
 select pg_temp.ok('claiming again on the same session is fine (no double count)', pg_temp.claim(1, 3, 'dev-owner-3')->>'ok' = 'true');
 create temp table four as select pg_temp.claim(1, 4, 'dev-owner-4') j; grant select on four to public;
-select pg_temp.ok('MUST REFUSE: owner 4th device is asked to pick one to sign out', (select j->>'reason' = 'pick' and jsonb_array_length(j->'devices') = 3 from four), (select j::text from four));
-select pg_temp.ok('the 4th device is not yet counted', (select count(*) from public.kiro_sessions where session_id = pg_temp.s(4)::uuid) = 0);
-select pg_temp.ok('MUST REFUSE: picking a session that is not one of yours', pg_temp.claim(1, 4, 'dev-owner-4', 9)->>'reason' = 'pick_gone');
-select pg_temp.ok('owner picks device 1: the 4th device signs in', pg_temp.claim(1, 4, 'dev-owner-4', 1)->>'ok' = 'true');
+select pg_temp.ok('owner 4th device: logs in, no limit (0031)', (select j->>'ok' = 'true' from four), (select j::text from four));
+select pg_temp.ok('the 4th device is recorded', (select count(*) from public.kiro_sessions where session_id = pg_temp.s(4)::uuid) = 1);
+select pg_temp.ok('picking a session that is not yours signs nothing out', pg_temp.claim(1, 4, 'dev-owner-4', 9)->>'ok' = 'true' and pg_temp.role(1, 1) = '"owner"');
+select pg_temp.ok('an older app that picks device 1: device 1 is signed out', pg_temp.claim(1, 4, 'dev-owner-4', 1)->>'ok' = 'true');
 select pg_temp.ok('MUST REFUSE: device 1 no longer works', pg_temp.role(1, 1) = 'null', pg_temp.role(1, 1)::text);
 select pg_temp.ok('device 1 is told why', pg_temp.state(1, 1)->>'reason' = 'removed_by_owner', pg_temp.state(1, 1)::text);
 select pg_temp.ok('device 1 can get no new token (removed from Auth)', not exists (select 1 from auth.sessions where id = pg_temp.s(1)::uuid));
 select pg_temp.ok('MUST REFUSE: a signed-out session cannot claim again', pg_temp.claim(1, 1, 'dev-owner-1')->>'ok' = 'false');
 select pg_temp.ok('the same device signing in again replaces its old sign-in', pg_temp.claim(1, 5, 'dev-owner-2')->>'ok' = 'true'
   and pg_temp.state(1, 2)->>'reason' = 'signed_in_again' and pg_temp.role(1, 5) = '"owner"');
-select pg_temp.ok('still at most 3 owner devices', (select count(*) from public.kiro_sessions where user_id = pg_temp.u(1)::uuid and ended_at is null) = 3);
+select pg_temp.ok('the same device is never counted twice', (select count(*) from public.kiro_sessions where user_id = pg_temp.u(1)::uuid and ended_at is null and device_id = 'dev-owner-2') = 1);
 -- owner every 30 days
 update public.kiro_sessions set signed_in_at = now() - interval '31 days' where session_id = pg_temp.s(3)::uuid;
-select pg_temp.ok('MUST REFUSE: owner sign-in older than 30 days', pg_temp.role(1, 3) = 'null');
-select pg_temp.ok('and the device is told: monthly sign-in', pg_temp.state(1, 3)->>'reason' = 'month');
-select pg_temp.ok('an old owner sign-in does not count toward 3', pg_temp.claim(1, 6, 'dev-owner-6')->>'ok' = 'true', pg_temp.claim(1, 6, 'dev-owner-6')::text);
+select pg_temp.ok('owner log-in older than 30 days still works (no monthly password, 0031)', pg_temp.role(1, 3) = '"owner"');
+select pg_temp.ok('and the device is told all is well', pg_temp.state(1, 3)->>'ok' = 'true');
+select pg_temp.ok('a 5th owner device logs in too', pg_temp.claim(1, 6, 'dev-owner-6')->>'ok' = 'true', pg_temp.claim(1, 6, 'dev-owner-6')::text);
 -- staff: 1 device
 select pg_temp.ok('staff signs in on phone A', pg_temp.claim(5, 7, 'dev-staff-a')->>'ok' = 'true');
 select pg_temp.ok('staff works on phone A (role cashier)', pg_temp.role(5, 7) = '"cashier"');
-select pg_temp.ok('staff signs in on phone B', pg_temp.claim(5, 8, 'dev-staff-b')->>'ok' = 'true' and pg_temp.claim(5, 8, 'dev-staff-b')->'ended' is not null);
-select pg_temp.ok('MUST REFUSE: phone A is signed out at once', pg_temp.role(5, 7) = 'null');
-select pg_temp.ok('phone A is told: signed in on another device', pg_temp.state(5, 7)->>'reason' = 'signed_in_elsewhere');
+select pg_temp.ok('staff signs in on phone B', pg_temp.claim(5, 8, 'dev-staff-b')->>'ok' = 'true');
+select pg_temp.ok('staff on 2 phones: phone A still works (0031)', pg_temp.role(5, 7) = '"cashier"');
+select pg_temp.ok('phone A is told all is well', pg_temp.state(5, 7)->>'ok' = 'true');
 select pg_temp.ok('phone B works', pg_temp.role(5, 8) = '"cashier"');
 update public.kiro_sessions set signed_in_at = now() - interval '90 days' where session_id = pg_temp.s(8)::uuid;
 select pg_temp.ok('staff has no 30-day limit', pg_temp.role(5, 8) = '"cashier"');
@@ -96,7 +96,7 @@ select pg_temp.ok('MUST REFUSE: no session id in the sign-in', pg_temp.as_s(pg_t
 select pg_temp.ok('MUST REFUSE: not signed in (anon)', pg_temp.as_anon(format('select public.session_claim(%L::uuid, %L, %L)', pg_temp.c1(), 'dev-anon-1', 'x')) like '%permission denied%');
 select pg_temp.ok('MUST REFUSE: nobody reads the sessions table directly', pg_temp.as_s(pg_temp.u(1), pg_temp.s(4), 'select to_jsonb(count(*)) from public.kiro_sessions')->>'error' like '%permission denied%');
 select pg_temp.ok('MUST REFUSE: ending sessions is not callable', pg_temp.as_s(pg_temp.u(1), pg_temp.s(4), 'select to_jsonb(public.kiro_end_sessions(array[]::uuid[], ''signed_out'', null))')->>'error' like '%permission denied%');
-select pg_temp.ok('the activity log records each device signed out', (select count(*) from public.audit_log where action = 'Device signed out' and company_id = pg_temp.c1()::uuid) >= 4);
+select pg_temp.ok('the activity log records each device signed out', (select count(*) from public.audit_log where action = 'Device signed out' and company_id = pg_temp.c1()::uuid) >= 3);
 -- changeover ends: an unclaimed sign-in is refused
 select pg_temp.ok('before the changeover ends, an unclaimed sign-in works', pg_temp.role(1, 9) = '"owner"');
 update public.kiro_session_rule set strict_from = now() - interval '1 minute';
