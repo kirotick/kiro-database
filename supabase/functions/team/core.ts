@@ -93,7 +93,7 @@ export function handoutPassword(d: Deps): string {
 }
 const USERNAME = /^[a-z0-9][a-z0-9._-]{2,29}$/;
 const UUIDV = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const TEAM_ROLES = ['ceo', 'cmo', 'team', 'founder'];
+const TEAM_ROLES = ['ceo', 'cmo', 'team', 'sales', 'founder'];
 const COUNTRY = /^[A-Z]{2}$/;
 const OUTLETS = ['restaurant', 'cafe', 'food_truck', 'cloud_kitchen', 'bar', 'bakery', 'qsr', 'other'];
 // Own password rules: at least 10 signs with a letter and a number, and not the handed-out one.
@@ -131,7 +131,7 @@ async function handout(d: Deps, token: string, b: any): Promise<Response> {
     const username = String(b.username || '').trim().toLowerCase(), name = String(b.name || '').trim(), rl = String(b.role || '');
     if (!USERNAME.test(username)) return reply(400, { error: 'Username: 3 to 30 small letters or numbers (dot, dash and underscore allowed).' });
     if (name.length < 1 || name.length > 60) return reply(400, { error: 'Type their name (up to 60 letters).' });
-    if (!TEAM_ROLES.includes(rl)) return reply(400, { error: 'Choose CEO, CMO, Team or Founder.' });
+    if (!TEAM_ROLES.includes(rl)) return reply(400, { error: 'Choose CEO, CMO, Team, Sales or Founder.' });
     const password = handoutPassword(d), email = username + '@team.kirobill.com';
     const login = await d.createLoginWithPassword(email, password);
     if (login.exists) return reply(400, { error: 'That username is taken. Choose another.' });
