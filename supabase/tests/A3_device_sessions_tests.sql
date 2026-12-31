@@ -52,6 +52,9 @@ create or replace function pg_temp.role(u int, s int) returns jsonb language sql
   select pg_temp.as_s(pg_temp.u(u), pg_temp.s(s), format('select coalesce(to_jsonb(public.my_role_in(%L::uuid)), ''null''::jsonb)', pg_temp.c1())) $$;
 create or replace function pg_temp.state(u int, s int) returns jsonb language sql as $$ select pg_temp.as_s(pg_temp.u(u), pg_temp.s(s), 'select public.session_state()') $$;
 
+-- These checks are for the no-limit rules of 0031; the role limits of 0033 have their own tests (A6), so they are
+-- switched off here (in this test database only).
+delete from public.kiro_device_limits;
 select pg_temp.ok('a shop was made', pg_temp.c1() is not null);
 -- owner: 3 devices
 select pg_temp.ok('owner device 1 signs in', pg_temp.claim(1, 1, 'dev-owner-1')->>'ok' = 'true', pg_temp.claim(1, 1, 'dev-owner-1')::text);
