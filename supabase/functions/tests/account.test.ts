@@ -73,6 +73,14 @@ check('MUST REFUSE: someone with no shop', (await call({ action: 'pay_start' }, 
 delete env.KIRO_RAZORPAY_KEY_SECRET;
 check('keys not added yet: says payments are not switched on', (await call({ action: 'pay_start' }, me)).status === 503);
 env.KIRO_RAZORPAY_KEY_SECRET = 'not-a-real-secret';
+// Founder switch (0034): Razorpay payments to KIRO off -> no new link, plain words; on again -> as before.
+sql(`update public.kiro_switches set razorpay_on = false where id = 1`);
+const before = rz.length;
+r = await call({ action: 'pay_start' }, me);
+check('switch off: paying KIRO is paused, in plain words', r.status === 503 && /paused/.test(r.json.error), r);
+check('switch off: Razorpay is not asked for a link', rz.length === before);
+check('switch off: no payment row is started', sql(`select count(*) from public.kiro_payments where company_id='${CO}'`) === '0');
+sql(`update public.kiro_switches set razorpay_on = true where id = 1`);
 rzDown = true;
 r = await call({ action: 'pay_start' }, me);
 check('Razorpay down: plain words, payment marked failed', r.status === 502 && sql(`select count(*) from public.kiro_payments where company_id='${CO}' and status='failed'`) === '1', r);
@@ -86,6 +94,10 @@ check('the app gets the Razorpay page', r.json.short_url === links[link].short_u
 check('tapping Pay again reuses the same link (no double links)', (await call({ action: 'pay_start' }, me)).json.short_url === links[link].short_url && rz.filter((x) => x[0] === 'POST').length === 2);
 r = await call({ action: 'pay_check' }, me);
 check('not paid yet: waiting, shop still closed', r.json.status === 'waiting' && !active(), r);
+sql(`update public.kiro_switches set razorpay_on = false where id = 1`);
+r = await call({ action: 'pay_check' }, me);
+check('switch off: a link already made is still checked (nobody who paid is lost)', r.status === 200 && r.json.status === 'waiting', r);
+sql(`update public.kiro_switches set razorpay_on = true where id = 1`);
 
 // webhook
 const ev = (id: string) => JSON.stringify({ event: 'payment_link.paid', payload: { payment_link: { entity: { id, status: 'paid' } } } });
