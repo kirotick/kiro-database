@@ -117,6 +117,10 @@ export async function handle(req: Request, d: Deps): Promise<Response> {
         const s = await settle(d, row.data);
         return reply(200, s);
       }
+      // Founder switch (0034): when Razorpay payments to KIRO are off, no new payment link is made. A payment already
+      // made is still checked above (pay_check). If the switch is not on the server yet, payments stay on.
+      const open = await d.rpc('kiro_pay_open', {});
+      if (!open.error && open.data === false) return reply(503, { error: 'Paying KIRO online is paused right now. Call or WhatsApp the KIRO team to pay, and your plan is switched on by hand.' });
       const st = await d.rpc('kiro_pay_begin', { p_user: user });
       if (st.error) {
         const m = st.error.message;
