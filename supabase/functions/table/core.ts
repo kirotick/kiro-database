@@ -45,6 +45,8 @@ const WORDS: Record<string, [number, string]> = {
   off: [409, 'This restaurant is not taking orders by QR right now. Please ask the staff.'],
   too_many: [429, 'Too many orders from this table in a short time. Please ask the staff.'],
   no_gateway: [409, 'Online payment is not set up here. Please ask the staff.'],
+  too_many_calls: [429, 'You called several times just now. A waiter will come; please wait a moment.'],
+  bad_kind: [400, 'Please reload the page and try again.'],
 };
 function failFor(code: string): Fail { const w = WORDS[code] || [400, 'Something went wrong. Please ask the staff.']; return new Fail(w[0], w[1]); }
 
@@ -176,6 +178,23 @@ async function act(d: Deps, b: any): Promise<unknown> {
       if (!s || !s.ok) throw failFor('not_found');
       if (s.status !== 'awaiting_payment') return { status: s.status };
       return startPay(d, id, keyHash, s.table);
+    }
+    // Stage 2 (1 Jan 2027, database 0035): call a waiter, ask for the bill, or ask for water.
+    case 'call': {
+      const t = String(b.token || ''), key = String(b.key || ''), kind = String(b.kind || '');
+      if (!TOKEN.test(t)) throw failFor('not_found');
+      if (!KEY.test(key)) throw new Fail(400, 'Please reload the page and try again.');
+      if (!['waiter', 'bill', 'water'].includes(kind)) throw failFor('bad_kind');
+      const r = await rpc(d, 'qr_call', { p_token: t, p_kind: kind, p_key_hash: await d.sha256hex(key) });
+      if (!r || !r.ok) throw failFor(r && r.error);
+      return { id: r.id, kind: r.kind, status: r.status, again: !!r.again };
+    }
+    case 'call_status': {
+      const id = String(b.id || ''), key = String(b.key || '');
+      if (!UUID.test(id) || !KEY.test(key)) throw failFor('not_found');
+      const s = await rpc(d, 'qr_call_status', { p_id: id, p_key_hash: await d.sha256hex(key) });
+      if (!s || !s.ok) throw failFor('not_found');
+      return { id: s.id, kind: s.kind, status: s.status, name: s.name || null };
     }
     default:
       throw new Fail(400, 'Unknown action.');

@@ -179,6 +179,66 @@ sql(`update public.online_payments set next_check_at = now() - interval '1 secon
 r = await call({ action: 'status', id: O4, key: KEY2 });
 check('MUST REFUSE: PhonePe shows a different amount → order NOT paid', r.json.status === 'awaiting_payment' && sql(`select status from public.guest_orders where id='${O4}'`) === 'awaiting_payment', r);
 
+// ---------- Stage 2 (1 Jan 2027, 0035): call a waiter, ask for the bill, ask for water ----------
+// The shop's waiter from test 10 (Sita); the kitchen and other roles are checked in A8_table_calls_tests.sql.
+const WAITER = sql(`select user_id from public.staff where company_id='${A}' and role='waiter' and active limit 1`);
+const WNAME = sql(`select name from public.staff where user_id='${WAITER}' and company_id='${A}'`);
+function asUser(u: string, q: string): any {
+  try { return JSON.parse(sql(`select set_config('request.jwt.claims', ${lit(JSON.stringify({ sub: u, role: 'authenticated' }))}, false); set role authenticated; select to_jsonb(${q});`).split('\n').pop() || 'null'); }
+  catch (e: any) { const m = String(e.stderr || e.message).match(/ERROR:\s+(.*)/); return { error: m ? m[1] : 'error' }; }
+}
+publish('staff', MENU);
+const KEY3 = 'c'.repeat(30), KEY4 = 'd'.repeat(30);
+r = await call({ action: 'call', token: T1, kind: 'waiter', key: KEY3 });
+const C1 = r.json.id;
+check('guest calls a waiter: the call is open', r.status === 200 && r.json.status === 'open' && r.json.kind === 'waiter' && !r.json.again, r);
+r = await call({ action: 'call', token: T1, kind: 'waiter', key: KEY4 });
+check('a second phone at the same table calling again: the same call, no second ring', r.json.id === C1 && r.json.again === true, r);
+r = await call({ action: 'call', token: T1, kind: 'bill', key: KEY3 });
+const C2 = r.json.id;
+check('asking for the bill is its own call', r.status === 200 && r.json.kind === 'bill' && C2 !== C1, r);
+r = await call({ action: 'call', token: T1, kind: 'dance', key: KEY3 });
+check('MUST REFUSE: an unknown kind of call', r.status === 400, r);
+r = await call({ action: 'call', token: 'X'.repeat(20), kind: 'waiter', key: KEY3 });
+check('MUST REFUSE: a table QR that does not exist', r.status === 404, r);
+r = await call({ action: 'call', token: T1, kind: 'waiter', key: 'short' });
+check('MUST REFUSE: a call without a proper phone key', r.status === 400, r);
+let list = asUser(WAITER, `public.qr_calls('${A}')`);
+check('the waiter sees both calls with the table name', Array.isArray(list) && list.length === 2 && list.every((x: any) => x.tableName === 'T1'), list);
+r = await call({ action: 'call_status', id: C1, key: KEY3 });
+check('guest: "Waiter called" (open, no name yet)', r.json.status === 'open' && r.json.name === null, r);
+r = await call({ action: 'call_status', id: C1, key: KEY4 });
+check('MUST REFUSE: another phone cannot read this call', r.status === 404, r);
+let a = asUser(WAITER, `public.qr_call_ack('${C1}')`);
+check('the waiter taps "I\'m going"', a.ok === true && a.status === 'coming' && a.ackName === WNAME, a);
+a = asUser(OWNER, `public.qr_call_ack('${C1}')`);
+check('a second device tapping "I\'m going" is told who is already going', a.ok === false && a.status === 'coming' && a.ackName === WNAME, a);
+r = await call({ action: 'call_status', id: C1, key: KEY3 });
+check('guest sees the first name only: "' + WNAME.split(' ')[0] + ' is coming"', r.json.status === 'coming' && r.json.name === WNAME.split(' ')[0], r);
+a = asUser(WAITER, `public.qr_call_done('${C1}')`);
+check('Done closes the call', a.ok === true && a.status === 'done', a);
+a = asUser(OWNER, `public.qr_call_done('${C2}')`);
+check('Done also works on a call nobody took yet (already at the table)', a.ok === true && sql(`select ack_name from public.guest_calls where id='${C2}'`) !== '', a);
+list = asUser(WAITER, `public.qr_calls('${A}')`);
+check('closed calls leave the list', Array.isArray(list) && list.length === 0, list);
+r = await call({ action: 'call', token: T1, kind: 'waiter', key: KEY3 });
+check('after Done, the table can call again (a new call)', r.status === 200 && r.json.id !== C1 && !r.json.again, r);
+const C5 = r.json.id;
+sql(`update public.guest_calls set created_at = now() - interval '21 minutes' where id='${C5}'`);
+r = await call({ action: 'call_status', id: C5, key: KEY3 });
+check('a call nobody answered in 20 minutes expires', r.json.status === 'expired', r);
+sql(`delete from public.guest_calls where company_id='${A}'`);
+for (const k of ['waiter', 'bill', 'water']) { await call({ action: 'call', token: T1, kind: k, key: KEY3 }); }
+sql(`update public.guest_calls set status = 'done' where company_id='${A}'`);
+for (const k of ['waiter', 'bill', 'water']) { await call({ action: 'call', token: T1, kind: k, key: KEY3 }); }
+sql(`update public.guest_calls set status = 'done' where company_id='${A}'`);
+r = await call({ action: 'call', token: T1, kind: 'waiter', key: KEY3 });
+check('MUST REFUSE: more than 6 calls from one table in 10 minutes', r.status === 429 && /several times/.test(r.json.error), r);
+publish('staff', MENU, false);
+r = await call({ action: 'call', token: T1, kind: 'water', key: KEY3 });
+check('MUST REFUSE: calls when the shop has QR switched off', r.status === 409, r);
+check('MUST REFUSE: nobody reads the calls table directly', String((asUser(WAITER, `(select count(*) from public.guest_calls)`) || {}).error || '').includes('permission denied'));
+
 // ---------- request checks ----------
 r = await call('{not json'); check('broken request → 400', r.status === 400);
 r = await call({ action: 'menu', token: T1, pad: 'x'.repeat(20000) }); check('huge request → 413', r.status === 413);
