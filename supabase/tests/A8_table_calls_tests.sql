@@ -59,5 +59,29 @@ select pg_temp.ok('MUST REFUSE: anon cannot list calls', pg_temp.as_anon(format(
 select pg_temp.ok('MUST REFUSE: nobody reads the calls table directly', pg_temp.as_val(pg_temp.u(1), 'select to_jsonb(count(*)) from public.guest_calls')::text like '%permission denied%');
 select pg_temp.ok('MUST REFUSE: a bad phone key is refused', (public.qr_call('CALLTEST2345CALLTEST', 'bill', 'not-a-hash'))->>'error' = 'not_found');
 select pg_temp.ok('the table is RLS-protected with no policies', (select relrowsecurity from pg_class where oid = 'public.guest_calls'::regclass) and not exists (select 1 from pg_policies where tablename = 'guest_calls'));
+
+-- 0036: Call the manager; water and bill choices.
+create temp table c2 as select public.qr_call('CALLTEST2345CALLTEST', 'manager', pg_temp.kh(), null) j; grant select on c2 to public;
+create or replace function pg_temp.mid() returns text language sql as $$ select j->>'id' from c2 $$;
+select pg_temp.ok('0036: a manager call is made', (select j->>'ok' = 'true' and j->>'kind' = 'manager' from c2), (select j::text from c2));
+select pg_temp.ok('0036: water with a choice (bottled)', (public.qr_call('CALLTEST2345CALLTEST', 'water', pg_temp.kh(), 'bottle'))->>'detail' = 'bottle');
+select pg_temp.ok('0036: asking water again with a new choice updates it (warm)', (public.qr_call('CALLTEST2345CALLTEST', 'water', pg_temp.kh(), 'warm'))->>'detail' = 'warm');
+select pg_temp.ok('0036: the bill with how they pay (UPI)', (public.qr_call('CALLTEST2345CALLTEST', 'bill', pg_temp.kh(), 'upi'))->>'detail' = 'upi');
+select pg_temp.ok('0036 MUST REFUSE: a bill choice on water', (public.qr_call('CALLTEST2345CALLTEST', 'water', pg_temp.kh(), 'upi'))->>'error' = 'bad_kind');
+select pg_temp.ok('0036 MUST REFUSE: made-up text as a choice', (public.qr_call('CALLTEST2345CALLTEST', 'bill', pg_temp.kh(), '<script>'))->>'error' = 'bad_kind');
+select pg_temp.ok('0036 MUST REFUSE: a choice on a waiter call', (public.qr_call('CALLTEST2345CALLTEST', 'waiter', pg_temp.kh(), 'cash'))->>'error' = 'bad_kind');
+select pg_temp.ok('0036 MUST REFUSE: an unknown kind', (public.qr_call('CALLTEST2345CALLTEST', 'chef', pg_temp.kh(), null))->>'error' = 'bad_kind');
+select pg_temp.ok('0036: the table cannot hold a wrong choice even by direct write', (select count(*) = 0 from public.guest_calls where detail is not null and not public.qr_call_detail_ok(kind, detail)));
+select pg_temp.ok('0036: the guest sees their choice in the status', (public.qr_call_status((select id from public.guest_calls where kind = 'bill' and status = 'open' limit 1), pg_temp.kh()))->>'detail' = 'upi');
+select pg_temp.ok('0036: staff list shows the choice', exists (select 1 from jsonb_array_elements(pg_temp.as_val(pg_temp.u(6), format('select public.qr_calls(%L::uuid)', pg_temp.c1()))) e where e->>'kind' = 'water' and e->>'detail' = 'warm'));
+select pg_temp.ok('0036: cashier does NOT see the manager call', not exists (select 1 from jsonb_array_elements(pg_temp.as_val(pg_temp.u(6), format('select public.qr_calls(%L::uuid)', pg_temp.c1()))) e where e->>'kind' = 'manager'));
+select pg_temp.ok('0036: owner sees the manager call', exists (select 1 from jsonb_array_elements(pg_temp.as_val(pg_temp.u(1), format('select public.qr_calls(%L::uuid)', pg_temp.c1()))) e where e->>'kind' = 'manager'));
+select pg_temp.ok('0036 MUST REFUSE: cashier cannot answer the manager call', pg_temp.as_val(pg_temp.u(6), format('select public.qr_call_ack(%L::uuid)', pg_temp.mid()))::text like '%not_allowed%');
+select pg_temp.ok('0036 MUST REFUSE: cashier cannot close the manager call', pg_temp.as_val(pg_temp.u(6), format('select public.qr_call_done(%L::uuid)', pg_temp.mid()))::text like '%not_allowed%');
+select pg_temp.ok('0036: manager answers the manager call with their name', (pg_temp.as_val(pg_temp.u(5), format('select public.qr_call_ack(%L::uuid)', pg_temp.mid())))->>'ackName' = 'Mani Manager');
+select pg_temp.ok('0036: guest sees the manager''s first name', (public.qr_call_status(pg_temp.mid()::uuid, pg_temp.kh()))->>'name' = 'Mani');
+select pg_temp.ok('0036: manager closes it', (pg_temp.as_val(pg_temp.u(5), format('select public.qr_call_done(%L::uuid)', pg_temp.mid())))->>'status' = 'done');
+select pg_temp.ok('0036: the old 3-part call still works (server before/after the update)', (public.qr_call('CALLTEST2345CALLTEST', 'manager', pg_temp.kh()))->>'ok' = 'true');
+select pg_temp.ok('0036 MUST REFUSE: anon cannot use the new call', pg_temp.as_anon('select public.qr_call(''CALLTEST2345CALLTEST'', ''water'', ''' || pg_temp.kh() || ''', ''normal'')') like '%permission denied%');
 select n, case when ok then 'PASS' else 'FAIL' end as result, name, info from results order by n;
 select count(*) filter (where ok) || ' passed, ' || count(*) filter (where not ok) || ' failed' as summary from results;

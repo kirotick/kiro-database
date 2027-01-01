@@ -181,20 +181,25 @@ async function act(d: Deps, b: any): Promise<unknown> {
     }
     // Stage 2 (1 Jan 2027, database 0035): call a waiter, ask for the bill, or ask for water.
     case 'call': {
-      const t = String(b.token || ''), key = String(b.key || ''), kind = String(b.kind || '');
+      // 0036 (1 Jan 2027): "manager" added; water and bill carry a choice (checked here and again in the database).
+      const t = String(b.token || ''), key = String(b.key || ''), kind = String(b.kind || ''), detail = b.detail == null ? '' : String(b.detail);
       if (!TOKEN.test(t)) throw failFor('not_found');
       if (!KEY.test(key)) throw new Fail(400, 'Please reload the page and try again.');
-      if (!['waiter', 'bill', 'water'].includes(kind)) throw failFor('bad_kind');
-      const r = await rpc(d, 'qr_call', { p_token: t, p_kind: kind, p_key_hash: await d.sha256hex(key) });
+      if (!['waiter', 'bill', 'water', 'manager'].includes(kind)) throw failFor('bad_kind');
+      const CHOICES: Record<string, string[]> = { water: ['normal', 'bottle', 'warm'], bill: ['cash', 'upi', 'card'] };
+      if (detail && !(CHOICES[kind] || []).includes(detail)) throw failFor('bad_kind');
+      const args: Record<string, unknown> = { p_token: t, p_kind: kind, p_key_hash: await d.sha256hex(key) };
+      if (detail) args.p_detail = detail;
+      const r = await rpc(d, 'qr_call', args);
       if (!r || !r.ok) throw failFor(r && r.error);
-      return { id: r.id, kind: r.kind, status: r.status, again: !!r.again };
+      return { id: r.id, kind: r.kind, status: r.status, detail: r.detail || null, again: !!r.again };
     }
     case 'call_status': {
       const id = String(b.id || ''), key = String(b.key || '');
       if (!UUID.test(id) || !KEY.test(key)) throw failFor('not_found');
       const s = await rpc(d, 'qr_call_status', { p_id: id, p_key_hash: await d.sha256hex(key) });
       if (!s || !s.ok) throw failFor('not_found');
-      return { id: s.id, kind: s.kind, status: s.status, name: s.name || null };
+      return { id: s.id, kind: s.kind, status: s.status, detail: s.detail || null, name: s.name || null };
     }
     default:
       throw new Fail(400, 'Unknown action.');
