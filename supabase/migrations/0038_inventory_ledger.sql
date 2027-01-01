@@ -46,7 +46,7 @@ create table if not exists public.inv_moves (
   delta_milli   bigint not null check (delta_milli between -10000000000 and 10000000000),
   counted_milli bigint,                                   -- only for 'count': what was counted
   value_paise   bigint not null default 0 check (value_paise between 0 and 100000000000),
-  why           text check (why is null or why ~ '^[a-z_]{1,20}$'),   -- take-out reason key (waste, used, staff ...)
+  why           text check (why is null or why ~ '^[a-z_]{1,20}$'),   -- take-out reason key: used, staff, wasted, expired, broken, other
   reason        text check (reason is null or char_length(reason) <= 200),
   ref           text check (ref is null or char_length(ref) <= 80),   -- the bill id for sale / sale_back
   at            timestamptz not null default now(),
@@ -330,11 +330,11 @@ begin
       from public.inv_items i
       left join (select item_id,
           sum(case when kind in ('sale', 'sale_back') then -delta_milli else 0 end) sold,
-          sum(case when kind = 'out' and why = 'waste' then -delta_milli else 0 end) waste,
-          sum(case when kind in ('out', 'given') and coalesce(why, '') <> 'waste' then -delta_milli else 0 end) used,
+          sum(case when kind = 'out' and why in ('wasted', 'expired', 'broken', 'waste') then -delta_milli else 0 end) waste,
+          sum(case when kind in ('out', 'given') and coalesce(why, '') not in ('wasted', 'expired', 'broken', 'waste') then -delta_milli else 0 end) used,
           sum(case when kind = 'in' then delta_milli else 0 end) bought,
           sum(case when kind = 'in' then value_paise else 0 end) bought_v,
-          sum(case when kind = 'out' and why = 'waste' then value_paise else 0 end) waste_v,
+          sum(case when kind = 'out' and why in ('wasted', 'expired', 'broken', 'waste') then value_paise else 0 end) waste_v,
           sum(case when kind = 'sale' then value_paise when kind = 'sale_back' then -value_paise else 0 end) used_v
         from public.inv_moves where company_id = p_company and at >= v_from and at < v_to group by item_id) p on p.item_id = i.id
       left join (select item_id, sum(delta_milli) q from public.inv_moves where company_id = p_company group by item_id) h on h.item_id = i.id

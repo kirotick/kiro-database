@@ -55,7 +55,7 @@ select pg_temp.ok('cashier adds 10 kg rice for 500 rupees', (pg_temp.q(6, 'selec
 select pg_temp.ok('average cost is 50 rupees per kg', (select avg_cost = 5000 from public.inv_items where company_id = pg_temp.c1()::uuid and id = 'rice'));
 create temp table dup as select pg_temp.q(6, 'select public.inv_moves_push(' || pg_temp.c() || ', ''[{"id":"m1","itemId":"rice","kind":"in","deltaMilli":10000,"valuePaise":50000}]''::jsonb)') j;
 select pg_temp.ok('the same move sent twice is added once (no double stock)', (select j->>'already' = '1' from dup) and pg_temp.have('rice') = 10000);
-create temp table ws as select pg_temp.q(7, 'select public.inv_moves_push(' || pg_temp.c() || ', ''[{"id":"m2","itemId":"rice","kind":"out","deltaMilli":-500,"why":"waste","reason":"Spilled"}]''::jsonb)') j;
+create temp table ws as select pg_temp.q(7, 'select public.inv_moves_push(' || pg_temp.c() || ', ''[{"id":"m2","itemId":"rice","kind":"out","deltaMilli":-500,"why":"wasted","reason":"Spilled"}]''::jsonb)') j;
 select pg_temp.ok('kitchen takes out 0.5 kg as waste', (select j->>'added' = '1' from ws) and pg_temp.have('rice') = 9500);
 select pg_temp.ok('waste is valued at average cost (25 rupees)', (select value_paise = 2500 from public.inv_moves where company_id = pg_temp.c1()::uuid and id = 'm2'));
 -- Two devices change rice "at once": both changes are kept (the old design lost one)
