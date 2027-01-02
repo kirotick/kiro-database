@@ -265,6 +265,47 @@ r = await call({ action: 'call', token: T1, kind: 'water', key: KEY3 });
 check('MUST REFUSE: calls when the shop has QR switched off', r.status === 409, r);
 check('MUST REFUSE: nobody reads the calls table directly', String((asUser(WAITER, `(select count(*) from public.guest_calls)`) || {}).error || '').includes('permission denied'));
 
+// ---------- 0039: secure table sessions (the phone check) ----------
+sql(`update public.qr_shops set enabled = true, check_phones = false where company_id='${A}'`);
+r = await call({ action: 'menu', token: T1 });
+check('0039: the menu says whether phones are checked (off)', r.status === 200 && r.json.checkPhones === false, r);
+r = await call({ action: 'join', token: T1, device: 'e'.repeat(30), label: 'iPhone' });
+check('0039: with the check off, join says no check is needed', r.status === 200 && r.json.check === false, r);
+sql(`update public.qr_shops set check_phones = true where company_id='${A}'`);
+sql(`update public.guest_orders set created_at = created_at - interval '1 hour' where company_id='${A}'`);
+r = await call({ action: 'menu', token: T1 });
+check('0039: the menu says phones are checked (on)', r.json.checkPhones === true, r);
+const DEV1 = 'p'.repeat(32), DEV2 = 'q'.repeat(32);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: KEY, idem: 'idem-sess-0001' });
+check('0039 MUST REFUSE: an order with only the QR (no allowed phone)', r.status === 409 && /not open for ordering/.test(r.json.error), r);
+r = await call({ action: 'join', token: T1, device: DEV1, label: 'iPhone <b>' });
+check('0039: Start ordering: the table is requested and the phone waits', r.status === 200 && r.json.check === true && r.json.session === 'requested' && r.json.device === 'waiting', r);
+r = await call({ action: 'join', token: T1, device: 'short' });
+check('0039 MUST REFUSE: a bad phone secret', r.status === 400, r);
+r = await call({ action: 'join_status', token: T1, device: DEV1 });
+check('0039: the phone sees it is waiting', r.json.device === 'waiting', r);
+let ses = asUser(WAITER, `public.qr_sessions('${A}')`);
+const D1 = ses && ses.sessions && ses.sessions[0] && ses.sessions[0].devices[0] && ses.sessions[0].devices[0].id;
+check('0039: the captain sees the waiting phone, its name cleaned', !!D1 && ses.sessions[0].devices[0].label === 'iPhone b', ses);
+let dec = asUser(WAITER, `public.qr_device_decide('${D1}', true)`);
+check('0039: the captain allows it: the table opens', dec && dec.status === 'allowed', dec);
+r = await call({ action: 'join_status', token: T1, device: DEV1 });
+check('0039: the phone sees it is allowed, and by whom', r.json.device === 'allowed' && r.json.session === 'open' && !!r.json.by, r);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: KEY, device: DEV1, idem: 'idem-sess-0002' });
+check('0039: the allowed phone orders', r.status === 200 && !!r.json.id, r);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: KEY, device: DEV2, idem: 'idem-sess-0003' });
+check('0039 MUST REFUSE: another phone that was never allowed', r.status === 403 && /not allowed this phone/.test(r.json.error), r);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: KEY, device: DEV1, idem: 'idem-sess-0002' });
+check('0039: the same order sent twice comes back once', r.status === 200 && sql(`select count(*) from public.guest_orders where idem='idem-sess-0002'`) === '1', r);
+const SID = sql(`select id from public.table_sessions where company_id='${A}' and status='open' limit 1`);
+dec = asUser(WAITER, `public.qr_session_close('${SID}', 'paid')`);
+check('0039: staff close the table after payment', dec && dec.ok === true, dec);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: KEY, device: DEV1, idem: 'idem-sess-0004' });
+check('0039 MUST REFUSE: the old phone secret after the table is closed', r.status === 409, r);
+r = await call({ action: 'join_status', token: T1, device: DEV1 });
+check('0039: the phone sees the table is closed', r.json.session === 'closed', r);
+sql(`update public.qr_shops set check_phones = false where company_id='${A}'`);
+
 // ---------- request checks ----------
 r = await call('{not json'); check('broken request → 400', r.status === 400);
 r = await call({ action: 'menu', token: T1, pad: 'x'.repeat(20000) }); check('huge request → 413', r.status === 413);

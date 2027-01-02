@@ -47,6 +47,10 @@ const WORDS: Record<string, [number, string]> = {
   no_gateway: [409, 'Online payment is not set up here. Please ask the staff.'],
   too_many_calls: [429, 'You called several times just now. A waiter will come; please wait a moment.'],
   bad_kind: [400, 'Please reload the page and try again.'],
+  // 0039 (2 Jan 2027): secure table sessions.
+  table_closed: [409, 'This table is not open for ordering yet. Tap Start ordering and wait for the staff to allow your phone.'],
+  phone_not_allowed: [403, 'The staff have not allowed this phone to order yet. Please wait, or ask the staff.'],
+  too_many_phones: [429, 'Too many phones at this table. Please ask the staff.'],
 };
 function failFor(code: string): Fail { const w = WORDS[code] || [400, 'Something went wrong. Please ask the staff.']; return new Fail(w[0], w[1]); }
 
@@ -110,6 +114,7 @@ function publicMenu(r: any) {
   const m: Menu = r.menu || { cats: [], items: [], ctx: {} };
   return {
     shop: r.shop, table: r.table, area: r.area, mode: r.mode, payOnline: r.mode === 'pay_first' && !!r.provider, provider: r.provider || null,
+    checkPhones: !!r.check_phones,
     pricesIncludeTax: !!(m.ctx && m.ctx.pricesIncludeTax), cats: (m.cats || []).map((c) => ({ id: c.id, name: c.name })),
     items: (m.items || []).map((it) => ({ id: it.id, catId: it.catId || '', name: it.name, pricePaise: it.pricePaise, foodType: it.foodType || '',
       variants: (it.variants || []).map((v) => ({ name: v.name, pricePaise: v.pricePaise })), soldOut: !!it.soldOut })),
@@ -148,7 +153,12 @@ async function act(d: Deps, b: any): Promise<unknown> {
       if (r.mode === 'pay_first' && !r.provider) throw failFor('no_gateway');
       const keyHash = await d.sha256hex(key);
       const note = str(b.note, 200).replace(/[\u0000-\u001f]/g, ' ').trim();
-      const placed = await rpc(d, 'qr_place', { p_token: String(b.token), p_lines: lines, p_total: price.total, p_note: note, p_idem: idem, p_key_hash: keyHash });
+      // 0039: the phone's own secret (from Start ordering). With the shop's phone check on, the database refuses an order
+      // unless this phone was allowed by the staff in the table's open session.
+      const dev = b.device == null ? '' : String(b.device);
+      if (dev && !KEY.test(dev)) throw new Fail(400, 'Please reload the page and try again.');
+      const placed = await rpc(d, 'qr_place', { p_token: String(b.token), p_lines: lines, p_total: price.total, p_note: note, p_idem: idem, p_key_hash: keyHash,
+        p_device_hash: dev ? await d.sha256hex(dev) : null });
       if (!placed || !placed.ok) throw failFor(placed && placed.error);
       const out: any = { id: placed.id, status: placed.status, mode: placed.mode, total_paise: Number(placed.total_paise) };
       if (placed.status === 'awaiting_payment') Object.assign(out, await startPay(d, placed.id, keyHash, r.table));
@@ -178,6 +188,24 @@ async function act(d: Deps, b: any): Promise<unknown> {
       if (!s || !s.ok) throw failFor('not_found');
       if (s.status !== 'awaiting_payment') return { status: s.status };
       return startPay(d, id, keyHash, s.table);
+    }
+    // 0039 (2 Jan 2027): Start ordering. The phone sends its own random secret (kept on the phone); the server stores
+    // only its SHA-256. The staff then allow or refuse the phone. The label is a short phone name for the staff card.
+    case 'join': {
+      const t = String(b.token || ''), dev = String(b.device || '');
+      if (!TOKEN.test(t)) throw failFor('not_found');
+      if (!KEY.test(dev)) throw new Fail(400, 'Please reload the page and try again.');
+      const r = await rpc(d, 'qr_join', { p_token: t, p_key_hash: await d.sha256hex(dev), p_label: str(b.label, 40) });
+      if (!r || !r.ok) throw failFor(r && r.error);
+      return { check: !!r.check, session: r.session || null, device: r.device || null };
+    }
+    case 'join_status': {
+      const t = String(b.token || ''), dev = String(b.device || '');
+      if (!TOKEN.test(t)) throw failFor('not_found');
+      if (!KEY.test(dev)) throw new Fail(400, 'Please reload the page and try again.');
+      const r = await rpc(d, 'qr_join_status', { p_token: t, p_key_hash: await d.sha256hex(dev) });
+      if (!r || !r.ok) throw failFor(r && r.error);
+      return { check: !!r.check, session: r.session || null, device: r.device || null, by: r.by || null };
     }
     // Stage 2 (1 Jan 2027, database 0035): call a waiter, ask for the bill, or ask for water.
     case 'call': {
