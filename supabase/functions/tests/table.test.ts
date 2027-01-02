@@ -306,6 +306,63 @@ r = await call({ action: 'join_status', token: T1, device: DEV1 });
 check('0039: the phone sees the table is closed', r.json.session === 'closed', r);
 sql(`update public.qr_shops set check_phones = false where company_id='${A}'`);
 
+// ---------- 0040: guest details and OTP ----------
+sql(`update public.qr_shops set enabled = true, check_phones = false, ask_guest = false, guest_otp = false where company_id='${A}'`);
+sql(`update public.guest_orders set created_at = created_at - interval '2 hours' where company_id='${A}'`);
+const GD1 = 'g'.repeat(32), GD2 = 'h'.repeat(32), GD3 = 'j'.repeat(32);
+r = await call({ action: 'menu', token: T1 });
+check('0040: the menu says guest details are off by default', r.json.askGuest === false && r.json.guestOtp === false, r);
+sql(`update public.qr_shops set ask_guest = true where company_id='${A}'`);
+r = await call({ action: 'menu', token: T1 });
+check('0040: the menu says the page must ask for details', r.json.askGuest === true && r.json.guestOtp === false, r);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: KEY, device: GD1, idem: 'idem-guest-0001' });
+check('0040 MUST REFUSE: an order before name and mobile', r.status === 403 && /name and mobile/.test(r.json.error), r);
+r = await call({ action: 'guest_give', token: T1, device: GD1, name: 'Asha', phone: '12345', consent: true });
+check('0040: a wrong mobile gets plain words', r.status === 400 && /10-digit/.test(r.json.error), r);
+r = await call({ action: 'guest_give', token: T1, device: GD1, name: 'Asha', phone: '9876512345', consent: false });
+check('0040: consent is required', r.status === 400 && /tick the box/.test(r.json.error), r);
+r = await call({ action: 'guest_give', token: T1, device: GD1, name: 'Asha', phone: '98765 12345', birthday: { month: 4, day: 31 }, consent: true });
+check('0040: 31 April is refused', r.status === 400 && /real birthday/.test(r.json.error), r);
+r = await call({ action: 'guest_give', token: T1, device: GD1, name: 'Asha', phone: '98765 12345', birthday: { month: 4, day: 14 }, consent: true });
+check('0040: details given (no OTP): done', r.status === 200 && r.json.done === true && r.json.status === 'given', r);
+r = await call({ action: 'guest_state', token: T1, device: GD1 });
+check('0040: the page sees the details are done, with the name and last 4 digits only', r.json.done === true && r.json.name === 'Asha' && r.json.phoneEnd === '2345' && !('phone' in r.json), r);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: KEY, device: GD1, idem: 'idem-guest-0002' });
+check('0040: after details the order goes through with the guest on it', r.status === 200 && sql(`select guest_id is not null from public.guest_orders where idem='idem-guest-0002'`) === 't', r);
+// OTP in test mode (no SMS set up)
+sql(`update public.qr_shops set guest_otp = true where company_id='${A}'`);
+r = await call({ action: 'guest_give', token: T1, device: GD2, name: 'Bala', phone: '9876522222', consent: true });
+check('0040: OTP on, no SMS set up: test mode, the code is NOT sent back to the phone', r.status === 200 && r.json.status === 'code_sent' && r.json.test === true && !('code' in r.json) && !JSON.stringify(r.json).match(/\d{6}/), r);
+const code2 = sql(`select test_code from public.qr_guest_links where key_hash='${hex(GD2)}'`);
+const staffCodes = asUser(WAITER, `public.qr_guest_codes('${A}')`);
+check('0040: the waiter sees the test code to read out', !!staffCodes && staffCodes.codes.some((c: any) => c.code === code2 && c.name === 'Bala'), staffCodes);
+r = await call({ action: 'guest_give', token: T1, device: GD2, name: 'Bala', phone: '9876522222', consent: true });
+check('0040: asking again at once says wait, with seconds', r.status === 429 && r.json.wait > 0, r);
+r = await call({ action: 'guest_verify', token: T1, device: GD2, code: code2 === '123456' ? '654321' : '123456' });
+check('0040: a wrong code says tries left', r.status === 400 && r.json.left === 4, r);
+r = await call({ action: 'guest_verify', token: T1, device: GD2, code: 'abc' });
+check('0040: a code that is not 6 digits is refused without using a try', r.status === 400 && sql(`select code_tries from public.qr_guest_links where key_hash='${hex(GD2)}'`) === '1', r);
+r = await call({ action: 'guest_verify', token: T1, device: GD1, code: code2 });
+check('0040 MUST REFUSE: another phone cannot use this code', r.status !== 200, r);
+r = await call({ action: 'guest_verify', token: T1, device: GD2, code: code2 });
+check('0040: the right code checks the number', r.status === 200 && r.json.done === true, r);
+r = await call({ action: 'order', token: T1, lines: [{ id: 'i1', qty: 1 }], key: KEY, device: GD2, idem: 'idem-guest-0003' });
+check('0040: the checked phone orders', r.status === 200, r);
+// Real SMS set up (stand-in sender)
+const sms: any[] = [];
+const smsDeps: Deps = { ...deps, smsReady: true, async sendSms(p, c, shop) { sms.push({ p, c, shop }); return true; } };
+const callSms = async (body: any) => { const res = await handle(new Request('https://x/', { method: 'POST', body: JSON.stringify(body) }), smsDeps); return { status: res.status, json: await res.json() }; };
+r = await callSms({ action: 'guest_give', token: T1, device: GD3, name: 'Chitra', phone: '+91 98765 33333', consent: true });
+check('0040: with SMS set up the code is sent to the 10-digit number, not in test mode', r.status === 200 && r.json.test === false && sms.length === 1 && sms[0].p === '9876533333' && /^\d{6}$/.test(sms[0].c), { r, sms });
+check('0040: with real SMS the code is never kept for staff', sql(`select test_code is null from public.qr_guest_links where key_hash='${hex(GD3)}'`) === 't');
+r = await callSms({ action: 'guest_verify', token: T1, device: GD3, code: sms[0].c });
+check('0040: the code from the SMS works', r.status === 200 && r.json.done === true, r);
+const failDeps: Deps = { ...deps, smsReady: true, async sendSms() { return false; } };
+const r9 = await handle(new Request('https://x/', { method: 'POST', body: JSON.stringify({ action: 'guest_give', token: T1, device: 'k'.repeat(32), name: 'Dev', phone: '9876544444', consent: true }) }), failDeps);
+const j9: any = await r9.json();
+check('0040: if the SMS fails the guest is told in plain words', r9.status === 502 && /could not be sent/.test(j9.error), j9);
+sql(`update public.qr_shops set ask_guest = false, guest_otp = false where company_id='${A}'`);
+
 // ---------- request checks ----------
 r = await call('{not json'); check('broken request → 400', r.status === 400);
 r = await call({ action: 'menu', token: T1, pad: 'x'.repeat(20000) }); check('huge request → 413', r.status === 413);

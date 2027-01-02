@@ -56,8 +56,23 @@ const razorpayDeps: Razorpay.Deps = {
   now: () => Date.now(),
 };
 
+// 0040: guest OTP by SMS through MSG91 (India, DLT). Set these as Edge Function secrets in Supabase
+// (Edge Functions > Secrets), never in the app: MSG91_AUTHKEY, MSG91_OTP_TEMPLATE_ID (the DLT-approved flow template),
+// and optionally MSG91_OTP_VAR (the template's variable name for the code, default "otp").
+// Until both are set, smsReady is false and the guest codes run in test mode (shown to the staff, no SMS sent).
+// NOT YET TESTED against MSG91: it needs the shop's approved DLT template first.
+const MSG91_KEY = Deno.env.get('MSG91_AUTHKEY') || '', MSG91_TPL = Deno.env.get('MSG91_OTP_TEMPLATE_ID') || '', MSG91_VAR = Deno.env.get('MSG91_OTP_VAR') || 'otp';
+async function sendSms(phone10: string, code: string, _shop: string): Promise<boolean> {
+  if (!/^[6-9][0-9]{9}$/.test(phone10) || !/^[0-9]{6}$/.test(code)) return false;
+  const res = await fetch('https://control.msg91.com/api/v5/flow', { method: 'POST', headers: { authkey: MSG91_KEY, 'Content-Type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ template_id: MSG91_TPL, short_url: '0', recipients: [{ mobiles: '91' + phone10, [MSG91_VAR]: code }] }), signal: AbortSignal.timeout(10000) });
+  if (!res.ok) return false;
+  let j: any = null; try { j = await res.json(); } catch { j = null; }
+  return !!j && j.type === 'success';
+}
+
 Deno.serve((req) => handle(req, {
-  rpc, sha256hex, siteUrl: SITE,
+  rpc, sha256hex, siteUrl: SITE, smsReady: !!(MSG91_KEY && MSG91_TPL), sendSms,
   async createPay(provider, x) {
     if (provider === 'phonepe') return PhonePe.guestCreate(phonepeDeps, x.company, { id: x.paymentId, merchant_order_id: x.merchantOrderId! }, x.amount, x.label, x.returnUrl);
     if (provider === 'paytm') return Paytm.guestCreate(paytmDeps, x.company, { id: x.paymentId, merchant_order_id: x.merchantOrderId! }, x.amount, x.label);
