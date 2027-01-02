@@ -16,6 +16,10 @@ export interface Deps {
   // Ask the gateway about a payment and record the answer (paid / failed / expired).
   refreshPay(provider: string, paymentId: string): Promise<void>;
   siteUrl: string;   // https://www.kirobill.com
+  // 0040: send a guest's 6-digit code by SMS. smsReady is false until the shop's SMS (DLT template) is set up in the
+  // function's secrets; then codes are NOT sent and the server runs in test mode (the staff read the code out).
+  smsReady?: boolean;
+  sendSms?(phone10: string, code: string, shop: string): Promise<boolean>;
 }
 
 export const CORS: Record<string, string> = {
@@ -51,6 +55,19 @@ const WORDS: Record<string, [number, string]> = {
   table_closed: [409, 'This table is not open for ordering yet. Tap Start ordering and wait for the staff to allow your phone.'],
   phone_not_allowed: [403, 'The staff have not allowed this phone to order yet. Please wait, or ask the staff.'],
   too_many_phones: [429, 'Too many phones at this table. Please ask the staff.'],
+  // 0040 (2 Jan 2027): guest details and OTP.
+  guest_details: [403, 'Please give your name and mobile number first.'],
+  bad_name: [400, 'Please type your name.'],
+  bad_phone: [400, 'Please type a 10-digit Indian mobile number.'],
+  bad_birthday: [400, 'Please pick a real birthday (day and month), or leave it empty.'],
+  no_consent: [400, 'Please tick the box to agree, so the restaurant can keep your details.'],
+  code_wait: [429, 'A code was just sent. Please wait a few seconds before asking again.'],
+  too_many_codes: [429, 'Too many codes were asked for. Please wait 15 minutes, or ask the staff.'],
+  wrong_code: [400, 'That code is not right. Please check the SMS and try again.'],
+  code_expired: [400, 'This code has expired. Tap Send again.'],
+  too_many_tries: [429, 'Too many wrong codes. Tap Send again for a new code.'],
+  no_code: [400, 'Please ask for a code first.'],
+  sms_failed: [502, 'The SMS could not be sent just now. Please try Send again, or ask the staff.'],
 };
 function failFor(code: string): Fail { const w = WORDS[code] || [400, 'Something went wrong. Please ask the staff.']; return new Fail(w[0], w[1]); }
 
@@ -114,7 +131,7 @@ function publicMenu(r: any) {
   const m: Menu = r.menu || { cats: [], items: [], ctx: {} };
   return {
     shop: r.shop, table: r.table, area: r.area, mode: r.mode, payOnline: r.mode === 'pay_first' && !!r.provider, provider: r.provider || null,
-    checkPhones: !!r.check_phones,
+    checkPhones: !!r.check_phones, askGuest: !!r.ask_guest, guestOtp: !!r.guest_otp,
     pricesIncludeTax: !!(m.ctx && m.ctx.pricesIncludeTax), cats: (m.cats || []).map((c) => ({ id: c.id, name: c.name })),
     items: (m.items || []).map((it) => ({ id: it.id, catId: it.catId || '', name: it.name, pricePaise: it.pricePaise, foodType: it.foodType || '',
       variants: (it.variants || []).map((v) => ({ name: v.name, pricePaise: v.pricePaise })), soldOut: !!it.soldOut })),
@@ -207,6 +224,42 @@ async function act(d: Deps, b: any): Promise<unknown> {
       if (!r || !r.ok) throw failFor(r && r.error);
       return { check: !!r.check, session: r.session || null, device: r.device || null, by: r.by || null };
     }
+    // 0040 (2 Jan 2027): guest details (name, mobile, birthday day + month) and the SMS code. The phone proves itself
+    // with its own secret (the same one used for Start ordering); the code never goes back to the phone.
+    case 'guest_state': {
+      const t = String(b.token || ''), dev = String(b.device || '');
+      if (!TOKEN.test(t)) throw failFor('not_found');
+      if (!KEY.test(dev)) throw new Fail(400, 'Please reload the page and try again.');
+      const r = await rpc(d, 'qr_guest_state', { p_token: t, p_key_hash: await d.sha256hex(dev) });
+      if (!r || !r.ok) throw failFor(r && r.error);
+      return { ask: !!r.ask, otp: !!r.otp, status: r.status || 'none', done: !!r.done, name: r.name || null, phoneEnd: r.phoneEnd || null, wait: Number(r.wait) || 0, test: !d.smsReady };
+    }
+    case 'guest_give': {
+      const t = String(b.token || ''), dev = String(b.device || '');
+      if (!TOKEN.test(t)) throw failFor('not_found');
+      if (!KEY.test(dev)) throw new Fail(400, 'Please reload the page and try again.');
+      const bd = b.birthday && typeof b.birthday === 'object' ? b.birthday : null;
+      const m = bd && Number.isInteger(bd.month) ? bd.month : null, day = bd && Number.isInteger(bd.day) ? bd.day : null;
+      const test = !(d.smsReady && d.sendSms);
+      const r = await rpc(d, 'qr_guest_give', { p_token: t, p_key_hash: await d.sha256hex(dev), p_name: str(b.name, 80), p_phone: str(b.phone, 20),
+        p_bmonth: m, p_bday: day, p_consent: b.consent === true, p_test: test });
+      if (!r || !r.ok) { const f = failFor(r && r.error); if (r && r.wait) (f as any).wait = r.wait; throw f; }
+      if (r.status === 'code_sent' && !test) {
+        let sent = false;
+        try { sent = await d.sendSms!(String(r.phone), String(r.code), String(r.shop || '')); } catch { sent = false; }
+        if (!sent) throw failFor('sms_failed');
+      }
+      return { status: r.status, done: !!r.done, test: r.status === 'code_sent' ? test : undefined, phoneEnd: r.phone ? String(r.phone).slice(-4) : undefined };
+    }
+    case 'guest_verify': {
+      const t = String(b.token || ''), dev = String(b.device || ''), code = String(b.code || '').replace(/\D/g, '');
+      if (!TOKEN.test(t)) throw failFor('not_found');
+      if (!KEY.test(dev)) throw new Fail(400, 'Please reload the page and try again.');
+      if (!/^[0-9]{6}$/.test(code)) throw failFor('wrong_code');
+      const r = await rpc(d, 'qr_guest_verify', { p_token: t, p_key_hash: await d.sha256hex(dev), p_code: code });
+      if (!r || !r.ok) { const f = failFor(r && r.error); if (r && r.left != null) (f as any).left = r.left; throw f; }
+      return { status: r.status, done: !!r.done };
+    }
     // Stage 2 (1 Jan 2027, database 0035): call a waiter, ask for the bill, or ask for water.
     case 'call': {
       // 0036 (1 Jan 2027): "manager" added; water and bill carry a choice (checked here and again in the database).
@@ -247,6 +300,7 @@ export async function handle(req: Request, d: Deps): Promise<Response> {
   } catch (e: any) {
     if (e instanceof Fail || (e && typeof e.status === 'number' && typeof e.message === 'string' && e.status >= 400 && e.status < 600)) {
       const body: any = { error: e.message }; if (e.shop) body.shop = e.shop;
+      if (e.wait != null) body.wait = e.wait; if (e.left != null) body.left = e.left;
       return reply(e.status, body);
     }
     return reply(500, { error: 'The server had a problem. Please try again or ask the staff.' });
